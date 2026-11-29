@@ -62,7 +62,7 @@ def true_disparity(selected, group, need):
     return abs(need[g1].mean() - need[g0].mean()), int(g0.sum()), int(g1.sum())
 
 
-def solve_cohort(seed, iteration, cohort, k, n_top, time_limit):
+def solve_cohort(seed, iteration, cohort, k, n_top, time_limit, solver="highs"):
     group = cohort[GROUP_COL].to_numpy()
     need = cohort[NEED_COL].to_numpy(dtype=np.float64)
     groups = [np.flatnonzero(group == g).tolist() for g in (0, 1)]
@@ -91,10 +91,10 @@ def solve_cohort(seed, iteration, cohort, k, n_top, time_limit):
         t0 = time.perf_counter()
         dp_sel, fallback = _solve_dp(groups, p.tolist(), [int(v) for v in rounded], k, floor, top_k)
         record("DP", dp_sel, time.perf_counter() - t0, rounded, {"fallback": fallback})
-        sel, info = solve_milp(groups, p, rounded, k, floor, time_limit=time_limit)
+        sel, info = solve_milp(groups, p, rounded, k, floor, time_limit=time_limit, solver=solver)
         record("MILP-int", sel if sel is not None else top_k, info["seconds"], rounded,
                {"fallback": sel is None, "splits": info["splits"], "status": info["status"]})
-        sel, info = solve_milp(groups, p, raw, k, floor, time_limit=time_limit)
+        sel, info = solve_milp(groups, p, raw, k, floor, time_limit=time_limit, solver=solver)
         record("MILP-raw", sel if sel is not None else top_k, info["seconds"], raw,
                {"fallback": sel is None, "splits": info["splits"], "status": info["status"]})
     return rows
@@ -144,6 +144,7 @@ def main():
     ap.add_argument("--pred-method", default="average")
     ap.add_argument("--time-limit", type=float, default=0.5,
                     help="seconds per split MILP solve; proving optimality can take hours")
+    ap.add_argument("--solver", default="highs", choices=["highs", "gurobi"])
     ap.add_argument("--n-jobs", type=int, default=-1)
     ap.add_argument("--out-dir", default="data/results/milp")
     args = ap.parse_args()
@@ -156,17 +157,19 @@ def main():
     frame = frame.merge(race, on="person_id", how="left")
     frame[GROUP_COL] = frame[GROUP_COL].fillna(0).astype(int)
     cohorts = sample_cohorts(frame, args.size, args.iters_per_seed)
-    print(f"[start] n={args.size} k={args.k} cohorts={len(cohorts)} models={args.n_top} "
+    print(f"[start] n={args.size} k={args.k} cohorts={len(cohorts)} models={args.n_top} solver={args.solver} limit={args.time_limit}s "
           f"loaded in {(time.time()-start)/60:.1f} min", flush=True)
 
     with parallel_config(backend="loky", inner_max_num_threads=1):
         results = Parallel(n_jobs=args.n_jobs)(
-            delayed(solve_cohort)(seed, it, cohort, args.k, args.n_top, args.time_limit)
+            delayed(solve_cohort)(seed, it, cohort, args.k, args.n_top, args.time_limit, args.solver)
             for seed, it, cohort in cohorts)
     df = pd.DataFrame([row for rows in results for row in rows])
     out_dir = ROOT / args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     tag = f"size-{args.size}_k-{args.k}_iters-{args.iters_per_seed}_models-{args.n_top}"
+    if args.solver != "highs":
+        tag += f"_{args.solver}"
     df.to_csv(out_dir / f"compare_{tag}.csv", index=False)
     text = summarise(df)
     (out_dir / f"summary_{tag}.txt").write_text(text + "\n")
