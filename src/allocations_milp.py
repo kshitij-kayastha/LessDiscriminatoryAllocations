@@ -147,16 +147,18 @@ def _run(c, constraints, integrality, bounds, options, solver="highs"):
 
 
 def _split_milp(groups, probabilities, needs, k, t, utility_requirement, *,
-                utility_weight=0.0, max_disparity=None, time_limit=None, solver="highs"):
+                utility_weight=0.0, max_disparity=None, time_limit=None, solver="highs",
+                utility_cap=None):
     """Solve one split. Returns (status, selected, disparity, utility).
 
     utility_weight > 0 minimises d - weight * utility. With max_disparity set
     the objective is maximum utility subject to disparity <= max_disparity."""
     n = len(probabilities)
     g0, g1 = groups
-    weights = np.zeros(n)
-    weights[g0] = -needs[g0] / t             # -m0(z)
-    weights[g1] = needs[g1] / (k - t)        # +m1(z)
+    scenarios = np.atleast_2d(needs)         # (M, n): one row of needs per model
+    weights = np.zeros_like(scenarios)
+    weights[:, g0] = -scenarios[:, g0] / t          # -m0^s(z)
+    weights[:, g1] = scenarios[:, g1] / (k - t)     # +m1^s(z)
     count_0 = np.zeros(n); count_0[g0] = 1
     count_1 = np.zeros(n); count_1[g1] = 1
 
@@ -164,9 +166,11 @@ def _split_milp(groups, probabilities, needs, k, t, utility_requirement, *,
     rows, lb, ub = [], [], []
     rows.append(np.append(count_0, 0.0)); lb.append(t); ub.append(t)
     rows.append(np.append(count_1, 0.0)); lb.append(k - t); ub.append(k - t)
-    rows.append(np.append(probabilities, 0.0)); lb.append(utility_requirement); ub.append(np.inf)
-    rows.append(np.append(-weights, 1.0)); lb.append(0.0); ub.append(np.inf)   # d >= m1 - m0
-    rows.append(np.append(weights, 1.0)); lb.append(0.0); ub.append(np.inf)    # d >= m0 - m1
+    rows.append(np.append(probabilities, 0.0)); lb.append(utility_requirement)
+    ub.append(np.inf if utility_cap is None else utility_cap)
+    for w in weights:                        # d >= |m1^s - m0^s| for every scenario
+        rows.append(np.append(-w, 1.0)); lb.append(0.0); ub.append(np.inf)
+        rows.append(np.append(w, 1.0)); lb.append(0.0); ub.append(np.inf)
     constraints = LinearConstraint(csr_matrix(np.vstack(rows)), lb, ub)
     d_upper = np.inf if max_disparity is None else max_disparity
     bounds = Bounds(np.append(np.zeros(n), 0.0), np.append(np.ones(n), d_upper))
@@ -185,18 +189,21 @@ def _split_milp(groups, probabilities, needs, k, t, utility_requirement, *,
         return res.status, None, np.inf, 0.0
     z = res.x[:n] > 0.5
     selected = np.flatnonzero(z)
-    m0 = needs[g0][z[g0]].mean()
-    m1 = needs[g1][z[g1]].mean()
-    return res.status, selected.tolist(), abs(m1 - m0), float(probabilities[z].sum())
+    m0 = scenarios[:, g0][:, z[g0]].mean(axis=1)
+    m1 = scenarios[:, g1][:, z[g1]].mean(axis=1)
+    return res.status, selected.tolist(), float(np.abs(m1 - m0).max()), float(probabilities[z].sum())
 
 
 def solve_milp(groups, probabilities, needs, k, utility_requirement, *,
                tie_break="exact", min_gap=None, time_limit=None, tie_tol=None,
-               solver="highs"):
+               solver="highs", utility_cap=None):
     """Least-discriminatory allocation of k people under the utility floor.
 
     groups: two lists of row indices (group 0, group 1); probabilities and
-    needs: arrays over the cohort; needs may be fractional. min_gap is the
+    needs: arrays over the cohort; needs may be fractional. needs may also be
+    a 2-D array (M, n) of M models' predictions: then d bounds the disparity
+    under every model and the solver minimises the worst one (LLDAV2 Sec 9.3
+    joint scenarios), still breaking ties by utility. min_gap is the
     smallest difference between two distinct achievable disparities (default
     4 / k^2 for integer needs, 0 for fractional ones, where ties do not occur
     in practice). Returns (selected indices, info) with the disparity, utility,
@@ -204,13 +211,15 @@ def solve_milp(groups, probabilities, needs, k, utility_requirement, *,
     selected is None when no split is feasible (the DP's fallback case).
     tie_tol: disparities within this of the minimum count as tied (default
     min(1e-4, 1/k^2)). solver: "highs" (scipy) or "gurobi" (gurobipy).
+    utility_cap: optional upper bound on the utility (a control for matching
+    another allocation's utility level).
     """
     if solver not in ("highs", "gurobi"):
         raise ValueError("solver must be 'highs' or 'gurobi'")
     if tie_tol is None:
         tie_tol = min(_TIE_TOL, 1.0 / k**2)
     probabilities = np.asarray(probabilities, dtype=np.float64)
-    needs = np.asarray(needs, dtype=np.float64)
+    needs = np.atleast_2d(np.asarray(needs, dtype=np.float64))
     g0, g1 = (np.asarray(g, dtype=np.int64) for g in groups)
     if tie_break not in ("weighted", "exact", None):
         raise ValueError("tie_break must be 'weighted', 'exact' or None")
@@ -230,7 +239,7 @@ def solve_milp(groups, probabilities, needs, k, utility_requirement, *,
     for t in range(max(1, k - len(g1)), min(len(g0), k - 1) + 1):
         status, selected, disparity, utility = _split_milp(
             (g0, g1), probabilities, needs, k, t, utility_requirement,
-            utility_weight=weight, time_limit=time_limit, solver=solver)
+            utility_weight=weight, time_limit=time_limit, solver=solver, utility_cap=utility_cap)
         if selected is not None:
             results.append((disparity, utility, t, selected, status))
     info = {"splits": len(results), "seconds": perf_counter() - started,
@@ -244,7 +253,8 @@ def solve_milp(groups, probabilities, needs, k, utility_requirement, *,
         for disparity, utility, t, selected, status in tied:
             status2, selected2, disparity2, utility2 = _split_milp(
                 (g0, g1), probabilities, needs, k, t, utility_requirement,
-                max_disparity=best + tie_tol, time_limit=time_limit, solver=solver)
+                max_disparity=best + tie_tol, time_limit=time_limit, solver=solver,
+                utility_cap=utility_cap)
             improved.append((disparity2, utility2, t, selected2, status2) if selected2 is not None
                             else (disparity, utility, t, selected, status))
         tied = improved
