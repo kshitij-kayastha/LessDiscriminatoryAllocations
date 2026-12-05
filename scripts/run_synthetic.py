@@ -70,8 +70,9 @@ def _row(common, name, model, result, group, h, mu_given, p):
             "k_0": counts[0], "k_1": counts[1]}
 
 
-def solve_cohort(cohort_id, cohort, P, MU, k, eval_models, lp_solver):
-    """cohort: DataFrame; P, MU: (M, n) predictions for its rows."""
+def solve_cohort(cohort_id, cohort, P, MU, k, eval_models, lp_solver, qualified=None):
+    """cohort: DataFrame; P, MU: (M, n) predictions for its rows; qualified: bool mask
+    for the multiplicity metrics (default: realised need >= 1)."""
     ids = cohort["person_id"].to_numpy()
     group = cohort["group"].to_numpy()
     h = cohort["true_need"].to_numpy(int)
@@ -117,7 +118,7 @@ def solve_cohort(cohort_id, cohort, P, MU, k, eval_models, lp_solver):
             ap_sets.append(ap_row["selected"])
     multiplicity = []
     for name, sets in (("DP", dp_sets), ("Approx", ap_sets)):
-        m = cohort_metrics(sets, list(range(n)), h >= 1)
+        m = cohort_metrics(sets, list(range(n)), (h >= 1) if qualified is None else np.asarray(qualified, bool))
         multiplicity.append({**common, "algorithm": name, **m})
     return rows, multiplicity
 
@@ -168,6 +169,7 @@ def main():
     ap.add_argument("--rate", type=float, default=0.5, help="positive rate for feature/linear/noisy/coin")
     ap.add_argument("--rates", type=float, nargs=2, default=(0.3, 0.7))
     ap.add_argument("--eta", type=float, default=0.0)
+    ap.add_argument("--scale", type=float, default=1.0, help="logit: signal strength")
     ap.add_argument("--bound", type=int, default=5)
     ap.add_argument("--shift", type=float, nargs=2, default=(0.0, 0.0))
     ap.add_argument("--include-group", action="store_true")
@@ -184,7 +186,7 @@ def main():
     ap.add_argument("--out-dir", default="data/results/synthetic")
     args = ap.parse_args()
 
-    setting = Setting(rule=args.rule, d=args.d, q=args.q, rate=args.rate, rates=tuple(args.rates), eta=args.eta,
+    setting = Setting(rule=args.rule, d=args.d, q=args.q, rate=args.rate, rates=tuple(args.rates), eta=args.eta, scale=args.scale,
                       bound=args.bound, shift=tuple(args.shift), include_group=args.include_group)
     start = time.time()
     rng = np.random.default_rng(args.seed)
@@ -207,7 +209,7 @@ def main():
     mult = pd.DataFrame([m for _, ms in results for m in ms])
     out_dir = ROOT / args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
-    tag = f"{setting.tag()}_n-{args.n}_k-{args.k}_cohorts-{args.cohorts}_models-{args.eval_models}"
+    tag = f"{setting.tag()}_train-{args.train}_n-{args.n}_k-{args.k}_cohorts-{args.cohorts}_models-{args.eval_models}"
     df.to_csv(out_dir / f"synthetic_{tag}.csv", index=False)
     mult.to_csv(out_dir / f"multiplicity_{tag}.csv", index=False)
     text = summarise(df, mult)

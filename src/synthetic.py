@@ -10,6 +10,10 @@ need h. Need rules, from simplest up:
   group_shift  binary, h = 1[x_0 > c_g] with c_g chosen so group g has positive
                rate rates[g] (default 0.3 / 0.7: group 1 needs more)
   noisy        binary, the linear rule with each label flipped w.p. eta
+  logit        binary, P(h = 1 | x) = sigmoid(a + scale * (x_0 + x_1) / sqrt 2) with
+               a set so the positive rate is `rate`; `scale` is the signal
+               strength (small = noisy labels, large = the linear step rule),
+               and a logistic regression on x is well specified, unlike noisy
 
 With binary need and an accurate model, disparity is zero whenever both groups
 have more needy people than the resource reaches (everyone selected has need
@@ -30,10 +34,11 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
+from scipy.optimize import brentq
 from scipy.stats import norm
 from sklearn.linear_model import LogisticRegression
 
-RULES = ("feature", "linear", "coin", "group_shift", "noisy", "count")
+RULES = ("feature", "linear", "coin", "group_shift", "noisy", "logit", "count")
 
 
 @dataclass
@@ -44,18 +49,21 @@ class Setting:
     rate: float = 0.5              # feature / linear / noisy / coin: positive rate
     rates: tuple = (0.3, 0.7)      # group_shift: positive rate per group
     eta: float = 0.0               # noisy: label flip probability
+    scale: float = 1.0             # logit: slope on the standardised index
     bound: int = 5                 # count: maximum need
     shift: tuple = (0.0, 0.0)      # count: added to the linear index per group
     include_group: bool = False    # give the model the group as a feature
 
     def tag(self):
         parts = [self.rule, f"d-{self.d}", f"q-{self.q:g}"]
-        if self.rule in ("feature", "linear", "noisy", "coin"):
+        if self.rule in ("feature", "linear", "noisy", "coin", "logit"):
             parts.append(f"rate-{self.rate:g}")
         if self.rule == "group_shift":
             parts.append(f"rates-{self.rates[0]:g}-{self.rates[1]:g}")
         if self.rule == "noisy":
             parts.append(f"eta-{self.eta:g}")
+        if self.rule == "logit":
+            parts.append(f"scale-{self.scale:g}")
         if self.rule == "count":
             parts.append(f"bound-{self.bound}_shift-{self.shift[0]:g}-{self.shift[1]:g}")
         if self.include_group:
@@ -65,6 +73,13 @@ class Setting:
 
 def _sigmoid(z):
     return 1.0 / (1.0 + np.exp(-z))
+
+
+def logit_intercept(rate, scale):
+    """a such that E[sigmoid(a + scale * Z)] = rate for Z standard normal."""
+    nodes, weights = np.polynomial.hermite_e.hermegauss(80)
+    weights = weights / weights.sum()
+    return brentq(lambda a: weights @ _sigmoid(a + scale * nodes) - rate, -30, 30)
 
 
 def generate(setting, n, rng):
@@ -89,6 +104,9 @@ def generate(setting, n, rng):
     elif r == "noisy":
         clean = (x[:, 0] + x[:, 1] > cut2).astype(float)
         mu = (1 - setting.eta) * clean + setting.eta * (1 - clean)
+    elif r == "logit":
+        a = logit_intercept(setting.rate, setting.scale)
+        mu = _sigmoid(a + setting.scale * (x[:, 0] + x[:, 1]) / np.sqrt(2.0))
     else:  # count
         prob = _sigmoid(x[:, 0] + x[:, 1] + np.asarray(setting.shift, float)[group])
         mu = setting.bound * prob

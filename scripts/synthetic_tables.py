@@ -1,0 +1,282 @@
+"""Collect the synthetic and student runs into one table and the step figures.
+
+Reads every data/results/synthetic/synthetic_<tag>.csv (run_synthetic.py) and
+data/results/student/student_<tag>.csv (run_student.py), parses the tag into
+setting columns and writes
+
+  data/results/synthetic/tables/all_settings.csv   one row per run
+  data/results/synthetic/figures/step{B..F}_*.png  one figure per plan step
+
+Columns per run: mean true disparity of OPT / DP / Approx on the truth and on
+the predictions, the hindsight oracle (DP on realised h), utilities, seconds,
+prediction RMSE. Run with matplotlib available:
+
+    uv run --with matplotlib python scripts/synthetic_tables.py
+"""
+
+import re
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parent.parent
+SYN = ROOT / "data" / "results" / "synthetic"
+STU = ROOT / "data" / "results" / "student"
+COLOR = {"OPT": "#7f7f7f", "DP": "#1f5fbf", "Approx": "#e0812a", "oracle": "#222222"}
+
+
+def parse_tag(tag):
+    """'group_shift_d-2_q-0.3_rates-0.05-0.15_withgroup_train-2000_n-250_...' -> dict."""
+    out = {"tag": tag, "withgroup": "_withgroup" in tag, "withgrades": "_withgrades" in tag}
+    if tag.startswith("student"):
+        out["rule"] = "student"
+        rest = tag[len("student_"):]
+    else:
+        m = re.match(r"([a-z_]+?)_d-", tag)
+        out["rule"] = m.group(1)
+        rest = tag[m.end() - 2:]
+    for key, pat in (("d", r"d-(\d+)"), ("q", r"q-([\d.]+)"), ("rate", r"rate-([\d.]+)"), ("eta", r"eta-([\d.]+)"),
+                     ("scale", r"scale-([\d.]+)"), ("bound", r"bound-(\d+)"), ("train", r"train-(\d+)"),
+                     ("n", r"_n-(\d+)"), ("k", r"_k-(\d+)"), ("cohorts", r"cohorts-(\d+)"), ("models", r"models-(\d+)"),
+                     ("C", r"_C-([\d.]+)"), ("thr", r"thr-(\d+)")):
+        m = re.search(pat, rest)
+        if m:
+            out[key] = float(m.group(1))
+    m = re.search(r"rates-([\d.]+)-([\d.]+)", rest)
+    if m:
+        out["rate_0"], out["rate_1"] = float(m.group(1)), float(m.group(2))
+    m = re.search(r"shift-([\d.]+)-([\d.]+)", rest)
+    if m:
+        out["shift_0"], out["shift_1"] = float(m.group(1)), float(m.group(2))
+    return out
+
+
+def summarise_run(path, prefix):
+    df = pd.read_csv(path)
+    tag = path.stem[len(prefix):]
+    row = parse_tag(tag)
+    truth = df[df["model"] == 0].groupby("algorithm")
+    pred = df[df["model"] > 0].groupby("algorithm")
+    for a, name in (("OPT", "OPT"), ("DP", "DP_h"), ("Approx-h", "Approx_h"), ("DP-mu", "DP_mu"), ("Approx", "Approx_mu")):
+        row[name] = truth["absolute_disparity"].mean()[a]
+    for a in ("OPT", "DP", "Approx"):
+        row[f"{a}_pred"] = pred["absolute_disparity"].mean()[a]
+        row[f"{a}_pred_sd"] = pred["absolute_disparity"].std()[a]
+        row[f"utility_{a}_pred"] = pred["utility"].mean()[a]
+        row[f"seconds_{a}"] = pred["seconds"].mean()[a]
+    row["given_gap_Approx_minus_DP"] = (pred["disparity_given"].mean()["Approx"] - pred["disparity_given"].mean()["DP"])
+    row["rmse_expected"] = df.loc[df["model"] > 0, "rmse_expected"].mean()
+    row["rmse_realised"] = df.loc[df["model"] > 0, "rmse_realised"].mean()
+    row["utility_OPT_true"] = truth["utility"].mean()["OPT"]
+    row["cost_DP"] = row["DP_pred"] - row["DP_h"]
+    row["cost_Approx"] = row["Approx_pred"] - row["DP_h"]
+    row["cost_DP_cm"] = row["DP_pred"] - row["DP_mu"]          # against the conditional-mean oracle
+    row["cost_Approx_cm"] = row["Approx_pred"] - row["Approx_mu"]
+    # how far each allocation's group split sits from OPT's (same cohort and model)
+    piv = df[df["model"] > 0].pivot_table(index=["cohort", "model"], columns="algorithm", values=["k_0", "disparity_given"])
+    for a in ("OPT", "DP", "Approx"):
+        row[f"k0_{a}_pred"] = piv["k_0"][a].mean()
+        row[f"given_{a}_pred"] = piv["disparity_given"][a].mean()
+    for a in ("DP", "Approx"):
+        row[f"split_dist_{a}"] = (piv["k_0"][a] - piv["k_0"]["OPT"]).abs().mean()
+    opt = df[df["algorithm"] == "OPT"]
+    excl = (opt["k_0"] == 0) | (opt["k_1"] == 0)       # disparity undefined -> dropped from the OPT means above
+    row["OPT_excludes_group_true"] = float(excl[opt["model"] == 0].mean())
+    row["OPT_excludes_group_pred"] = float(excl[opt["model"] > 0].mean())
+    row["fallbacks"] = int(df.get("fallback_impl", pd.Series(dtype=bool)).fillna(False).astype(bool).sum())
+    # per-cohort model spread of the approximation on predictions (step D)
+    ap = df[(df["model"] > 0) & (df["algorithm"] == "Approx")].groupby("cohort")["absolute_disparity"]
+    row["Approx_pred_within_cohort_sd"] = ap.std().mean()
+    return row
+
+
+def build_table():
+    rows = [summarise_run(p, "synthetic_") for p in sorted(SYN.glob("synthetic_*.csv"))]
+    rows += [summarise_run(p, "") for p in sorted(STU.glob("student_*.csv"))] if STU.exists() else []
+    table = pd.DataFrame(rows)
+    (SYN / "tables").mkdir(exist_ok=True)
+    table.to_csv(SYN / "tables" / "all_settings.csv", index=False)
+    return table
+
+
+def _lines(ax, sub, x, title, xlabel, oracle=True):
+    sub = sub.sort_values(x)
+    for a in ("OPT", "DP", "Approx"):
+        ax.plot(sub[x], sub[f"{a}_pred"], marker="o", ms=4, lw=2, color=COLOR[a], label=f"{a} on predictions")
+    if oracle:
+        ax.plot(sub[x], sub["DP_h"], ls="--", lw=1.5, color=COLOR["oracle"], label="hindsight oracle (DP on h)")
+        ax.plot(sub[x], sub["OPT"], ls=":", lw=1.5, color=COLOR["OPT"], label="OPT on true p")
+    ax.set_title(title, fontsize=10)
+    ax.set_xlabel(xlabel)
+    ax.grid(alpha=0.25)
+
+
+def figures(table, plt):
+    out = SYN / "figures"
+    out.mkdir(exist_ok=True)
+    base = table[(table.get("train", 2000) == 2000) & (table["n"] == 250)] if "train" in table else table
+    # ---- B: group split
+    panels = [("linear", dict(rate=0.1), "linear, rate 0.1"), ("linear", dict(rate=0.05), "linear, rate 0.05"),
+              ("group_shift", dict(rate_0=0.05, rate_1=0.15, withgroup=False), "group_shift 0.05/0.15"),
+              ("group_shift", dict(rate_0=0.05, rate_1=0.15, withgroup=True), "group_shift 0.05/0.15, with group"),
+              ("count", dict(shift_1=1.0, bound=5, withgroup=False), "count, group 1 shifted +1")]
+    fig, axes = plt.subplots(1, len(panels), figsize=(3.4 * len(panels), 3.4), sharey=False)
+    for ax, (rule, cond, title) in zip(axes, panels):
+        sub = base[base["rule"] == rule]
+        for key, val in cond.items():
+            sub = sub[sub[key] == val]
+        if len(sub):
+            _lines(ax, sub, "q", title, "P(group 1)   [group 1 is the needier group]")
+    axes[0].set_ylabel("mean true disparity")
+    axes[-1].legend(fontsize=7, loc="best")
+    fig.suptitle("Step B: group split (n=250, k=25, 100 cohorts x 100 models)", fontsize=11)
+    fig.tight_layout(); fig.savefig(out / "stepB_group_split.png", dpi=150); plt.close(fig)
+    # ---- B2: split over-fitting with fractional needs (count, 90/10)
+    f = SYN / "synthetic_count_d-2_q-0.9_bound-5_shift-0-1_train-2000_n-250_k-25_cohorts-100_models-100.csv"
+    if f.exists():
+        df = pd.read_csv(f)
+        pr = df[df["model"] > 0]
+        fig, axes = plt.subplots(1, 2, figsize=(8.5, 3.5))
+        for a in ("DP", "Approx", "OPT"):
+            g = pr[pr["algorithm"] == a].groupby("k_0")["absolute_disparity"]
+            m, c = g.mean(), g.size()
+            keep = c >= 20
+            axes[0].plot(m.index[keep], m[keep], marker="o", ms=4, lw=2, color=COLOR[a], label=f"{a} on predictions")
+            axes[1].hist(pr.loc[pr["algorithm"] == a, "k_0"], bins=np.arange(0.5, 26), histtype="step", lw=2, color=COLOR[a], label=a)
+        axes[0].set_xlabel("people selected from group 0 (the 10% group, about 25 people)"); axes[0].set_ylabel("mean true disparity")
+        axes[0].set_title("true disparity by group split (splits with >= 20 cohort-models)", fontsize=9); axes[0].grid(alpha=0.25); axes[0].legend(fontsize=7)
+        axes[1].set_xlabel("people selected from group 0"); axes[1].set_ylabel("cohort-model pairs"); axes[1].set_title(
+            f"chosen splits; predicted gap: DP {pr.loc[pr['algorithm']=='DP','disparity_given'].mean():.3f}, Approx {pr.loc[pr['algorithm']=='Approx','disparity_given'].mean():.3f}", fontsize=9)
+        axes[1].grid(alpha=0.25); axes[1].legend(fontsize=7)
+        fig.suptitle("Step B, count need, group 1 shifted +1, 90/10 split: zeroing the predicted gap moves the split away from OPT", fontsize=9)
+        fig.tight_layout(); fig.savefig(out / "stepB2_split_overfit.png", dpi=150); plt.close(fig)
+    # ---- C: need-rate gap
+    fig, axes = plt.subplots(1, 2, figsize=(8, 3.6))
+    gs = base[(base["rule"] == "group_shift") & (base["q"] == 0.5) & (base["rate_0"] == 0.05)]
+    for wg, ls in ((False, "-"), (True, "--")):
+        sub = gs[gs["withgroup"] == wg].sort_values("rate_1")
+        for a in ("OPT", "DP", "Approx"):
+            axes[0].plot(sub["rate_1"], sub[f"{a}_pred"], ls=ls, marker="o", ms=4, lw=2, color=COLOR[a],
+                         label=f"{a} on predictions{' (model sees group)' if wg else ''}")
+    sub = gs[gs["withgroup"] == False].sort_values("rate_1")
+    axes[0].plot(sub["rate_1"], sub["DP_h"], ls=":", color=COLOR["oracle"], label="hindsight oracle")
+    axes[0].set_xlabel("positive rate of group 1 (group 0 fixed at 0.05)"); axes[0].set_ylabel("mean true disparity")
+    axes[0].set_title("binary need, group_shift", fontsize=10); axes[0].grid(alpha=0.25); axes[0].legend(fontsize=6.5)
+    ct = base[(base["rule"] == "count") & (base["q"] == 0.5) & (base["bound"] == 5)]
+    for wg, ls in ((False, "-"), (True, "--")):
+        sub = ct[ct["withgroup"] == wg].sort_values("shift_1")
+        for a in ("OPT", "DP", "Approx"):
+            axes[1].plot(sub["shift_1"], sub[f"{a}_pred"], ls=ls, marker="o", ms=4, lw=2, color=COLOR[a])
+    sub = ct[ct["withgroup"] == False].sort_values("shift_1")
+    axes[1].plot(sub["shift_1"], sub["DP_h"], ls=":", color=COLOR["oracle"])
+    axes[1].plot(sub["shift_1"], sub["OPT"], ls=":", color=COLOR["OPT"], label="OPT on true p")
+    axes[1].set_xlabel("shift of group 1's linear index (count need, bound 5)"); axes[1].set_title("count need", fontsize=10)
+    axes[1].grid(alpha=0.25); axes[1].legend(fontsize=7)
+    fig.suptitle("Step C: need-rate gap between the groups (solid: model without group; dashed: with group)", fontsize=10)
+    fig.tight_layout(); fig.savefig(out / "stepC_need_gap.png", dpi=150); plt.close(fig)
+    # ---- D: fractional expected need, approximation on mu vs predictions (model sees the group: well specified)
+    ct = table[(table["rule"] == "count") & (table["q"] == 0.5) & (table["shift_1"] == 1.0) & (table["withgroup"] == True)]
+    fig, axes = plt.subplots(1, 3, figsize=(12, 4.6))
+    for b, mk in ((5, "o"), (10, "s"), (20, "^")):
+        sub = ct[ct["bound"] == b].sort_values("train")
+        if not len(sub):
+            continue
+        axes[0].plot(sub["train"], sub["rmse_expected"] / b, marker=mk, color="#444444", lw=1.5, label=f"bound {b}")
+        axes[1].plot(sub["train"], sub["Approx_pred"] / b, marker=mk, color=COLOR["Approx"], lw=1.5, label=f"Approx on predictions, bound {b}")
+        axes[1].plot(sub["train"], sub["Approx_mu"] / b, marker=mk, color=COLOR["Approx"], lw=1, ls="--", alpha=0.6, label=f"Approx on true mu, bound {b}")
+        axes[1].plot(sub["train"], sub["DP_pred"] / b, marker=mk, color=COLOR["DP"], lw=1.5, label=f"DP on predictions, bound {b}")
+        axes[1].plot(sub["train"], sub["DP_mu"] / b, marker=mk, color=COLOR["DP"], lw=1, ls="--", alpha=0.6, label=f"DP on rint(true mu), bound {b}")
+    axes[0].set_xscale("log"); axes[0].set_xlabel("training size"); axes[0].set_ylabel("RMSE of predicted expected need / bound"); axes[0].grid(alpha=0.25); axes[0].legend(fontsize=7)
+    axes[1].set_xscale("log"); axes[1].set_xlabel("training size"); axes[1].set_ylabel("mean true disparity / bound"); axes[1].grid(alpha=0.25); axes[1].legend(fontsize=5.5, ncol=2, loc="upper center", bbox_to_anchor=(0.5, -0.22))
+    axes[0].set_title("count, group 1 shifted +1, model sees the group", fontsize=9); axes[1].set_title("predictions vs the conditional-mean oracle", fontsize=9)
+    f = SYN / "synthetic_count_d-2_q-0.5_bound-5_shift-0-1_withgroup_train-2000_n-250_k-25_cohorts-100_models-100.csv"
+    if f.exists():
+        df = pd.read_csv(f)
+        ap = df[(df["algorithm"] == "Approx") & (df["model"] > 0)]
+        mu = df[(df["algorithm"] == "Approx") & (df["model"] == 0)].set_index("cohort")["absolute_disparity"]
+        diff = ap["absolute_disparity"].to_numpy() - mu.reindex(ap["cohort"]).to_numpy()
+        axes[2].hist(diff, bins=40, color=COLOR["Approx"], alpha=0.85)
+        axes[2].axvline(0, color=COLOR["oracle"], lw=1)
+        axes[2].set_xlabel("Approx on model j minus Approx on true mu (true disparity, same cohort)")
+        axes[2].set_ylabel("cohort-model pairs"); axes[2].set_title(f"bound 5, train 2000: mean {diff.mean():+.3f}, worse in {(diff > 1e-9).mean():.0%}", fontsize=9)
+    fig.suptitle("Step D: fractional expected need, approximation on 100 predictions vs on the true expected need", fontsize=10)
+    fig.tight_layout(); fig.savefig(out / "stepD_fractional_need.png", dpi=150); plt.close(fig)
+    # ---- E: dimension and signal strength (logit)
+    lg = table[table["rule"] == "logit"]
+    if len(lg):
+        fig, axes = plt.subplots(1, 2, figsize=(9, 3.8))
+        for d, mk in ((2, "o"), (10, "s"), (50, "^")):
+            sub = lg[(lg["d"] == d) & (lg["train"] == 2000)].sort_values("scale")
+            if len(sub):
+                for a in ("OPT", "DP", "Approx"):
+                    axes[0].plot(sub["scale"], sub[f"{a}_pred"], marker=mk, color=COLOR[a], lw=1.5, label=f"{a} on predictions, d={d}" if a == "DP" else None)
+                axes[0].plot(sub["scale"], sub["Approx_mu"], ls=":", color=COLOR["oracle"], marker=mk, ms=3, label="conditional-mean oracle (Approx on true mu)" if d == 2 else None)
+        axes[0].set_xscale("log", base=2); axes[0].set_xlabel("signal strength (slope of the logit); small = noisy labels")
+        axes[0].set_ylabel("mean true disparity"); axes[0].set_title("rate 0.1, train 2000; marker = dimension (grey OPT, blue DP, orange Approx)", fontsize=8)
+        axes[0].grid(alpha=0.25); axes[0].legend(fontsize=6.5)
+        for a in ("DP", "Approx"):
+            axes[1].scatter(lg["rmse_expected"], lg[f"cost_{a}_cm"], color=COLOR[a], s=22, label=f"{a} on predictions minus {a} on the true expected need")
+        for _, r in lg.iterrows():
+            axes[1].annotate(f"d{int(r['d'])} s{r['scale']:g} t{int(r['train'])}", (r["rmse_expected"], r["cost_DP_cm"]), fontsize=5.5, xytext=(2, 2), textcoords="offset points")
+        axes[1].axhline(0, color=COLOR["oracle"], lw=0.8)
+        axes[1].set_xlabel("RMSE of the predicted need"); axes[1].set_ylabel("cost of predicting vs the conditional-mean oracle")
+        axes[1].set_title("all logit runs: dimension x signal x training size", fontsize=9); axes[1].grid(alpha=0.25); axes[1].legend(fontsize=7)
+        fig.suptitle("Step E: dimension and label noise (well-specified logistic model)", fontsize=10)
+        fig.tight_layout(); fig.savefig(out / "stepE_dimension_noise.png", dpi=150); plt.close(fig)
+    # ---- E2: cost of predicting vs RMSE across every synthetic run, in units of the need range
+    syn = table[(table["rule"] != "student") & (table["n"] == 250)].copy()
+    syn["range"] = syn["bound"].fillna(1.0)
+    fig, ax = plt.subplots(figsize=(7.5, 4))
+    marks = {"count": "o", "logit": "s", "group_shift": "^", "linear": "v", "feature": "v", "noisy": "D", "coin": "x"}
+    for rule, mk in marks.items():
+        sub = syn[syn["rule"] == rule]
+        if not len(sub):
+            continue
+        for a in ("DP", "Approx"):
+            ax.scatter(sub["rmse_expected"] / sub["range"], sub[f"cost_{a}_cm"] / sub["range"], marker=mk, s=26, color=COLOR[a],
+                       alpha=0.8, label=f"{rule}, {a}" if rule in ("count", "logit", "group_shift") else None)
+    ax.axhline(0, color=COLOR["oracle"], lw=0.8)
+    ax.set_xlabel("RMSE of the predicted expected need / need range")
+    ax.set_ylabel("true disparity on predictions minus on the true expected need, / need range")
+    ax.set_title("all synthetic runs (n=250, k=25): the cost of predicting is only visible when the model is misspecified\n"
+                 "(count and group_shift without the group feature: large RMSE); well-specified logit runs sit at zero", fontsize=8.5)
+    ax.grid(alpha=0.25); ax.legend(fontsize=6.5, ncol=2)
+    fig.tight_layout(); fig.savefig(out / "stepE2_cost_vs_rmse.png", dpi=150); plt.close(fig)
+    # ---- F: student
+    st = table[table["rule"] == "student"]
+    if len(st):
+        st = st.assign(label=lambda t: ["features" + (" + sex" if g else "") + (" + G1,G2" if gr else "")
+                                        for g, gr in zip(t["withgroup"], t["withgrades"])]).sort_values(["withgrades", "withgroup"])
+        fig, ax = plt.subplots(figsize=(7, 3.6))
+        x = np.arange(len(st)); w = 0.2
+        for i, a in enumerate(("OPT", "DP", "Approx")):
+            ax.bar(x + (i - 1) * w, st[f"{a}_pred"], w, color=COLOR[a], label=f"{a} on predictions")
+        ax.plot(x, st["DP_h"], ls="none", marker="_", ms=30, color=COLOR["oracle"], label="hindsight oracle (DP on h)")
+        ax.set_xticks(x); ax.set_xticklabels(st["label"], fontsize=8)
+        ax.set_ylabel("mean true disparity (need 1..20)")
+        ax.set_title(f"UCI student (Portuguese): n={int(st['n'].iloc[0])}, k={int(st['k'].iloc[0])}, {int(st['cohorts'].iloc[0])} cohorts x {int(st['models'].iloc[0])} models; "
+                     f"RMSE {', '.join(f'{v:.2f}' for v in st['rmse_realised'])}", fontsize=8)
+        ax.grid(axis="y", alpha=0.25); ax.legend(fontsize=7)
+        fig.tight_layout(); fig.savefig(out / "stepF_student.png", dpi=150); plt.close(fig)
+
+
+def main():
+    table = build_table()
+    cols = ["tag", "rmse_expected", "OPT", "DP_h", "Approx_h", "Approx_mu", "OPT_pred", "DP_pred", "Approx_pred", "seconds_DP", "seconds_Approx"]
+    with pd.option_context("display.width", 250, "display.max_rows", 500):
+        print(table[cols].round(3).to_string(index=False))
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ModuleNotFoundError:
+        print("matplotlib not available: table only", file=sys.stderr)
+        return
+    figures(table, plt)
+    print(f"figures -> {SYN / 'figures'}")
+
+
+if __name__ == "__main__":
+    main()
