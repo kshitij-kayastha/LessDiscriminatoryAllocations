@@ -101,11 +101,13 @@ def build_table():
     return table
 
 
-def _lines(ax, sub, x, title, xlabel, oracle=True):
+def _lines(ax, sub, x, title, xlabel, oracle=True, given=False):
+    """given=False: disparity on the true need; given=True: on the predicted need the solver saw."""
     sub = sub.sort_values(x)
     for a in ("OPT", "DP", "Approx"):
-        ax.plot(sub[x], sub[f"{a}_pred"], marker="o", ms=4, lw=2, color=COLOR[a], label=f"{a} on predictions")
-    if oracle:
+        col = f"given_{a}_pred" if given else f"{a}_pred"
+        ax.plot(sub[x], sub[col], marker="o", ms=4, lw=2, color=COLOR[a], label=f"{a} on predictions")
+    if oracle and not given:
         ax.plot(sub[x], sub["DP_h"], ls="--", lw=1.5, color=COLOR["oracle"], label="hindsight oracle (DP on h)")
         ax.plot(sub[x], sub["OPT"], ls=":", lw=1.5, color=COLOR["OPT"], label="OPT on true p")
     ax.set_title(title, fontsize=10)
@@ -122,16 +124,18 @@ def figures(table, plt):
               ("group_shift", dict(rate_0=0.05, rate_1=0.15, withgroup=False), "group_shift 0.05/0.15"),
               ("group_shift", dict(rate_0=0.05, rate_1=0.15, withgroup=True), "group_shift 0.05/0.15, with group"),
               ("count", dict(shift_1=1.0, bound=5, withgroup=False), "count, group 1 shifted +1")]
-    fig, axes = plt.subplots(1, len(panels), figsize=(3.4 * len(panels), 3.4), sharey=False)
-    for ax, (rule, cond, title) in zip(axes, panels):
+    fig, rows = plt.subplots(2, len(panels), figsize=(3.4 * len(panels), 6.4), sharey=False)
+    for j, (rule, cond, title) in enumerate(panels):
         sub = base[base["rule"] == rule]
         for key, val in cond.items():
             sub = sub[sub[key] == val]
         if len(sub):
-            _lines(ax, sub, "q", title, "P(group 1)   [group 1 is the needier group]")
-    axes[0].set_ylabel("mean true disparity")
-    axes[-1].legend(fontsize=7, loc="best")
-    fig.suptitle("Step B: group split (n=250, k=25, 100 cohorts x 100 models)", fontsize=11)
+            _lines(rows[0][j], sub, "q", title, "")
+            _lines(rows[1][j], sub, "q", "same, disparity on the predicted need", "P(group 1)   [group 1 is the needier group]", given=True)
+    rows[0][0].set_ylabel("mean true disparity")
+    rows[1][0].set_ylabel("mean disparity on predicted need")
+    rows[0][-1].legend(fontsize=7, loc="best")
+    fig.suptitle("Step B: group split (n=250, k=25, 100 cohorts x 100 models). Top: on true need. Bottom: on the predicted need each solver optimised", fontsize=11)
     fig.tight_layout(); fig.savefig(out / "stepB_group_split.png", dpi=150); plt.close(fig)
     # ---- B2: split over-fitting with fractional needs (count, 90/10)
     f = SYN / "synthetic_count_d-2_q-0.9_bound-5_shift-0-1_train-2000_n-250_k-25_cohorts-100_models-100.csv"
@@ -239,7 +243,7 @@ def figures(table, plt):
                        alpha=0.8, label=f"{rule}, {a}" if rule in ("count", "logit", "group_shift") else None)
     ax.axhline(0, color=COLOR["oracle"], lw=0.8)
     ax.set_xlabel("RMSE of the predicted expected need / need range")
-    ax.set_ylabel("true disparity on predictions minus on the true expected need, / need range")
+    ax.set_ylabel("cost of predicting / need range\n(disparity on predictions minus on true mu)")
     ax.set_title("all synthetic runs (n=250, k=25): the cost of predicting is only visible when the model is misspecified\n"
                  "(count and group_shift without the group feature: large RMSE); well-specified logit runs sit at zero", fontsize=8.5)
     ax.grid(alpha=0.25); ax.legend(fontsize=6.5, ncol=2)
@@ -249,17 +253,90 @@ def figures(table, plt):
     if len(st):
         st = st.assign(label=lambda t: ["features" + (" + sex" if g else "") + (" + G1,G2" if gr else "")
                                         for g, gr in zip(t["withgroup"], t["withgrades"])]).sort_values(["withgrades", "withgroup"])
-        fig, ax = plt.subplots(figsize=(7, 3.6))
+        fig, axes = plt.subplots(1, 2, figsize=(12, 3.8), sharey=True)
         x = np.arange(len(st)); w = 0.2
-        for i, a in enumerate(("OPT", "DP", "Approx")):
-            ax.bar(x + (i - 1) * w, st[f"{a}_pred"], w, color=COLOR[a], label=f"{a} on predictions")
-        ax.plot(x, st["DP_h"], ls="none", marker="_", ms=30, color=COLOR["oracle"], label="hindsight oracle (DP on h)")
-        ax.set_xticks(x); ax.set_xticklabels(st["label"], fontsize=8)
-        ax.set_ylabel("mean true disparity (need 1..20)")
-        ax.set_title(f"UCI student (Portuguese): n={int(st['n'].iloc[0])}, k={int(st['k'].iloc[0])}, {int(st['cohorts'].iloc[0])} cohorts x {int(st['models'].iloc[0])} models; "
-                     f"RMSE {', '.join(f'{v:.2f}' for v in st['rmse_realised'])}", fontsize=8)
-        ax.grid(axis="y", alpha=0.25); ax.legend(fontsize=7)
+        for ax, given in zip(axes, (False, True)):
+            for i, a in enumerate(("OPT", "DP", "Approx")):
+                col = f"given_{a}_pred" if given else f"{a}_pred"
+                ax.bar(x + (i - 1) * w, st[col], w, color=COLOR[a], label=f"{a} on predictions")
+            if not given:
+                ax.plot(x, st["DP_h"], ls="none", marker="_", ms=30, color=COLOR["oracle"], label="hindsight oracle (DP on h)")
+            ax.set_xticks(x); ax.set_xticklabels(st["label"], fontsize=8)
+            ax.set_title("disparity on the predicted need (what each solver optimised)" if given else "disparity on the true need (20 - G3)", fontsize=9)
+            ax.grid(axis="y", alpha=0.25)
+        axes[0].set_ylabel("mean disparity (need 1..20)")
+        axes[0].set_ylim(0, 2.0); axes[0].legend(fontsize=7, ncol=2, loc="upper left")
+        fig.suptitle(f"UCI student (Portuguese): n={int(st['n'].iloc[0])}, k={int(st['k'].iloc[0])}, {int(st['cohorts'].iloc[0])} cohorts x {int(st['models'].iloc[0])} models; "
+                     f"RMSE {', '.join(f'{v:.2f}' for v in st['rmse_realised'])}", fontsize=9)
         fig.tight_layout(); fig.savefig(out / "stepF_student.png", dpi=150); plt.close(fig)
+    # ---- G: predicted-need vs true-need disparity, the settings quoted in the message
+    picks = [("linear 0.05", dict(rule="linear", rate=0.05, q=0.5)),
+             ("group_shift\n0.05/0.10\nwith group", dict(rule="group_shift", rate_1=0.1, q=0.5, withgroup=True)),
+             ("group_shift\n0.05/0.15\nno group", dict(rule="group_shift", rate_1=0.15, q=0.5, withgroup=False)),
+             ("count 0..5\nshift +1\nwith group", dict(rule="count", bound=5, shift_1=1.0, q=0.5, withgroup=True)),
+             ("count 0..5\nshift +1\n90/10 split", dict(rule="count", bound=5, shift_1=1.0, q=0.9)),
+             ("count 0..20\nshift +1\nwith group", dict(rule="count", bound=20, shift_1=1.0, q=0.5, withgroup=True)),
+             ("student\nno G1,G2", dict(rule="student", withgroup=False, withgrades=False)),
+             ("student\nwith G1,G2", dict(rule="student", withgroup=False, withgrades=True))]
+    sel = []
+    for label, cond in picks:
+        sub = table[(table["train"] == 2000) | (table["rule"] == "student")]
+        for key, val in cond.items():
+            sub = sub[sub[key] == val]
+        if len(sub) == 1:
+            sel.append((label, sub.iloc[0]))
+    if sel:
+        fig, ax = plt.subplots(figsize=(12, 4.2))
+        x = np.arange(len(sel)); w = 0.13
+        for i, a in enumerate(("OPT", "DP", "Approx")):
+            off = (i - 1) * 2.1 * w
+            ax.bar(x + off - w / 2, [r[f"given_{a}_pred"] for _, r in sel], w, color=COLOR[a], alpha=0.45, hatch="///", edgecolor=COLOR[a],
+                   label=f"{a}: on predicted need")
+            ax.bar(x + off + w / 2, [r[f"{a}_pred"] for _, r in sel], w, color=COLOR[a], label=f"{a}: on true need")
+        ax.set_xticks(x); ax.set_xticklabels([l for l, _ in sel], fontsize=8)
+        ax.set_ylabel("mean disparity (need units)")
+        ax.set_title("Disparity each solver thinks it achieved (hatched, on the predicted need) vs what it achieved (solid, on the true need)\n"
+                     "n=250, k=25, 100 cohorts x 100 models; student n=200, k=20, 200 cohorts", fontsize=9)
+        ax.grid(axis="y", alpha=0.25); ax.legend(fontsize=7, ncol=3)
+        fig.tight_layout(); fig.savefig(out / "stepG_predicted_vs_true.png", dpi=150); plt.close(fig)
+        # ---- H: one small panel per setting, three bars (OPT, DP, Approx) with the value printed
+        names = ("OPT", "DP", "Approx")
+        for given, fname, what in ((False, "compare_true_need.png", "disparity on the TRUE need"),
+                                   (True, "compare_predicted_need.png", "disparity on the PREDICTED need (what the solver optimised)")):
+            ncol = 4; nrow = int(np.ceil(len(sel) / ncol))
+            fig, axes = plt.subplots(nrow, ncol, figsize=(3.1 * ncol, 2.9 * nrow))
+            for ax, (label, r) in zip(axes.flat, sel):
+                vals = [r[f"given_{a}_pred" if given else f"{a}_pred"] for a in names]
+                bars = ax.bar(names, vals, color=[COLOR[a] for a in names], width=0.6)
+                top = max(vals) if max(vals) > 0 else 1.0
+                for b, v in zip(bars, vals):
+                    ax.text(b.get_x() + b.get_width() / 2, v + 0.02 * top, f"{v:.3f}", ha="center", va="bottom", fontsize=8)
+                if not given:
+                    ax.axhline(r["OPT"], ls=":", lw=1.2, color=COLOR["oracle"])
+                ax.set_ylim(0, 1.25 * top); ax.set_title(label.replace("\n", ", "), fontsize=9); ax.grid(axis="y", alpha=0.25)
+                ax.tick_params(labelsize=8)
+            for ax in axes.flat[len(sel):]:
+                ax.axis("off")
+            note = "; dotted line = OPT on the true need (no prediction)" if not given else ""
+            fig.suptitle(f"OPT vs DP vs Kshitij's approximation, {what}\n"
+                         f"allocations made on 100 bootstrap models per cohort; n=250, k=25, 100 cohorts (student: n=200, k=20, 200 cohorts){note}", fontsize=9.5)
+            fig.tight_layout(); fig.savefig(out / fname, dpi=150); plt.close(fig)
+        # ---- I: DP and Approx as a percentage change from OPT, true need
+        fig, ax = plt.subplots(figsize=(11, 3.8))
+        x = np.arange(len(sel)); w = 0.36
+        for i, a in enumerate(("DP", "Approx")):
+            pct = [100 * (r[f"{a}_pred"] - r["OPT_pred"]) / r["OPT_pred"] for _, r in sel]
+            bars = ax.bar(x + (i - 0.5) * w, pct, w, color=COLOR[a], label=f"{a} vs OPT")
+            for b, v in zip(bars, pct):
+                ax.text(b.get_x() + b.get_width() / 2, v + (2 if v >= 0 else -2), f"{v:+.0f}%", ha="center",
+                        va="bottom" if v >= 0 else "top", fontsize=8)
+        ax.axhline(0, color=COLOR["oracle"], lw=0.8)
+        ax.set_xticks(x); ax.set_xticklabels([l for l, _ in sel], fontsize=8)
+        ax.set_ylabel("change in true disparity relative to OPT (%)")
+        lo, hi = ax.get_ylim(); ax.set_ylim(lo - 8, hi + 8)
+        ax.set_title("How much each algorithm changes the true disparity compared with OPT on the same predictions (negative = better than OPT)", fontsize=9.5)
+        ax.grid(axis="y", alpha=0.25); ax.legend(fontsize=8)
+        fig.tight_layout(); fig.savefig(out / "compare_vs_opt.png", dpi=150); plt.close(fig)
 
 
 def main():
