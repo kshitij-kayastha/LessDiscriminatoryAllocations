@@ -11,6 +11,14 @@ drawn from a separate pool. Per cohort:
   model j  OPT_j, DP on rint(mu_j) and Approx on mu_j, with model j's own
            p_j and utility floor, for j = 1..eval_models
 
+For binary rules the O(n log n) zero-tolerance allocator of LLDAV2
+Proposition 2 (src/allocations_binary) runs as well: Binary0 on the raw
+probabilities (no ties, so it returns OPT) and Binary0-r2 on probabilities
+rounded to 0.01 (ties, so it can move the split). For count rules DP-x10 runs
+the DP on rint(10 mu): with few need levels (0/1/2) rint(mu) loses most of the
+information in the expected need and the plain DP cannot beat OPT. Noise knobs --feature-noise
+and --label-noise, model-generation methods --model-method (see src/synthetic).
+
 If Kshitij's approximation raises on a split (HiGHS returned an unknown
 status on one of the group_shift runs), the pair falls back to our
 src/allocations_approx and is flagged fallback_impl.
@@ -36,7 +44,8 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from src.synthetic import RULES, Setting, fit_bootstrap_models, generate, predict_needs  # noqa: E402
+from src.synthetic import MODEL_METHODS, RULES, Setting, fit_models, generate, observe, predict_needs  # noqa: E402
+from src.allocations_binary import binary_zero_tolerance  # noqa: E402
 from src.allocations_approx import solve_approx  # noqa: E402
 from src.kk.allocations import DPResult, dp as kk_dp, top_k as kk_top_k  # noqa: E402
 from src.kk.approximation import approximate as kk_approximate  # noqa: E402
@@ -70,7 +79,10 @@ def _row(common, name, model, result, group, h, mu_given, p):
             "k_0": counts[0], "k_1": counts[1]}
 
 
-def solve_cohort(cohort_id, cohort, P, MU, k, eval_models, lp_solver, qualified=None):
+SCALE = 10   # DP-x10: the DP on rint(SCALE * mu), a finer integer grid than rint(mu) for few-level needs
+
+
+def solve_cohort(cohort_id, cohort, P, MU, k, eval_models, lp_solver, qualified=None, binary=False, scaled=False):
     """cohort: DataFrame; P, MU: (M, n) predictions for its rows; qualified: bool mask
     for the multiplicity metrics (default: realised need >= 1)."""
     ids = cohort["person_id"].to_numpy()
@@ -96,6 +108,17 @@ def solve_cohort(cohort_id, cohort, P, MU, k, eval_models, lp_solver, qualified=
         t0 = time.perf_counter()
         res, fb = approximate(ids, group, mu_given, p, k, lp_solver)
         record("Approx", model, res, mu_given, p, time.perf_counter() - t0, {**extra, "fallback_impl": fb})
+        if scaled:   # the DP on a finer integer grid of the same expected need
+            t0 = time.perf_counter()
+            res = kk_dp(ids, group, np.rint(SCALE * mu_given).astype(int), p, k=k, epsilon=EPS)
+            record("DP-x10", model, res, mu_given, p, time.perf_counter() - t0, extra)
+        if binary:   # LLDAV2 Proposition 2: epsilon = 0, mu = p
+            t0 = time.perf_counter()
+            res = binary_zero_tolerance(ids, group, p, k=k)
+            record("Binary0", model, res, mu_given, p, time.perf_counter() - t0, extra)
+            t0 = time.perf_counter()
+            res = binary_zero_tolerance(ids, group, p, k=k, decimals=2)
+            record("Binary0-r2", model, res, mu_given, p, time.perf_counter() - t0, extra)
         if truth:   # like for like: both on the realised need, both on the rounded expectation
             t0 = time.perf_counter()
             res, fb = approximate(ids, group, needs_int.astype(float), p, k, lp_solver)
@@ -103,7 +126,8 @@ def solve_cohort(cohort_id, cohort, P, MU, k, eval_models, lp_solver, qualified=
             t0 = time.perf_counter()
             res = kk_dp(ids, group, np.rint(mu_given).astype(int), p, k=k, epsilon=EPS)
             record("DP-mu", model, res, mu_given, p, time.perf_counter() - t0, extra)
-        return rows[-2 - (2 if truth else 0)], rows[-1 - (2 if truth else 0)]
+        back = (2 if truth else 0) + (2 if binary else 0) + (1 if scaled else 0)
+        return rows[-2 - back], rows[-1 - back]
 
     run(0, p_true, mu_true, h, {"rmse_expected": 0.0, "rmse_realised": float(np.sqrt(np.mean((mu_true - h) ** 2)))}, truth=True)
     dp_sets, ap_sets = [], []
@@ -136,7 +160,13 @@ def summarise(df, mult):
     for a, label in truth_rows:
         lines.append(f"{label:40s} {truth['absolute_disparity'][a].mean():10.3f} {truth['absolute_disparity'][a].std():7.3f} "
                      f"{truth['utility'][a].mean():8.3f} {truth['seconds'][a].mean():8.3f}")
-    for a, label in (("OPT", "OPT (predicted p)"), ("DP", "DP on rint(predicted need)"), ("Approx", "Approx on predicted need")):
+    extra = [("Binary0", "Binary0 (eps=0) on predicted p"), ("Binary0-r2", "Binary0 on p rounded to 0.01"),
+             ("DP-x10", "DP on rint(10 x predicted need)")]
+    for a, label in [x for x in extra if x[0] in truth["absolute_disparity"]]:
+        lines.append(f"{label.replace('predicted', 'true'):40s} {truth['absolute_disparity'][a].mean():10.3f} {truth['absolute_disparity'][a].std():7.3f} "
+                     f"{truth['utility'][a].mean():8.3f} {truth['seconds'][a].mean():8.3f}")
+    for a, label in [("OPT", "OPT (predicted p)"), ("DP", "DP on rint(predicted need)"), ("Approx", "Approx on predicted need")] + \
+            [x for x in extra if x[0] in pred["absolute_disparity"]]:
         lines.append(f"{label:40s} {pred['absolute_disparity'][a].mean():10.3f} {pred['absolute_disparity'][a].std():7.3f} "
                      f"{pred['utility'][a].mean():8.3f} {pred['seconds'][a].mean():8.3f}")
     lines.append("")
@@ -148,6 +178,11 @@ def summarise(df, mult):
     lines.append(f"predictions, scored on the predicted need: Approx(raw) minus DP(rounded): mean {g.mean():+.4f}, Approx better in {(g < -1e-9).mean():.0%}, worse in {(g > 1e-9).mean():.0%}")
     d = pred["absolute_disparity"]["Approx"] - pred["absolute_disparity"]["DP"]
     lines.append(f"predictions, scored on TRUE need: Approx minus DP: mean {d.mean():+.3f}, better in {(d < -1e-9).mean():.0%}, worse in {(d > 1e-9).mean():.0%}")
+    if "Binary0-r2" in pred["absolute_disparity"]:
+        d = pred["absolute_disparity"]["Binary0-r2"] - pred["absolute_disparity"]["OPT"]
+        lines.append(f"predictions, scored on TRUE need: Binary0-r2 minus OPT: mean {d.mean():+.3f}, better in {(d < -1e-9).mean():.0%}, worse in {(d > 1e-9).mean():.0%}")
+        d = pred["absolute_disparity"]["Binary0"] - pred["absolute_disparity"]["OPT"]
+        lines.append(f"predictions: Binary0 (no rounding) differs from OPT in {(d.abs() > 1e-9).mean():.0%} of allocations (ties in p)")
     for a in ("DP", "Approx"):
         d = pred["absolute_disparity"][a].groupby("cohort").mean() - truth["absolute_disparity"]["DP"]
         lines.append(f"{a} on predictions minus the hindsight oracle: mean {d.mean():+.3f} (cost of predicting)")
@@ -173,6 +208,9 @@ def main():
     ap.add_argument("--bound", type=int, default=5)
     ap.add_argument("--shift", type=float, nargs=2, default=(0.0, 0.0))
     ap.add_argument("--include-group", action="store_true")
+    ap.add_argument("--feature-noise", type=float, default=0.0, help="sd of measurement error on the model's features")
+    ap.add_argument("--label-noise", type=float, default=0.0, help="share of training labels flipped / resampled")
+    ap.add_argument("--model-method", default="bootstrap", choices=MODEL_METHODS)
     ap.add_argument("--n", type=int, default=250)
     ap.add_argument("--k", type=int, default=25)
     ap.add_argument("--cohorts", type=int, default=100)
@@ -187,12 +225,15 @@ def main():
     args = ap.parse_args()
 
     setting = Setting(rule=args.rule, d=args.d, q=args.q, rate=args.rate, rates=tuple(args.rates), eta=args.eta, scale=args.scale,
-                      bound=args.bound, shift=tuple(args.shift), include_group=args.include_group)
+                      bound=args.bound, shift=tuple(args.shift), include_group=args.include_group,
+                      feature_noise=args.feature_noise, label_noise=args.label_noise, model_method=args.model_method)
     start = time.time()
     rng = np.random.default_rng(args.seed)
-    train = generate(setting, args.train, rng)
-    pool = generate(setting, args.cohorts * args.n, rng)
-    models, levels = fit_bootstrap_models(train, setting, args.models, rng, C=args.C)
+    train = observe(generate(setting, args.train, rng), setting, rng)
+    pool = observe(generate(setting, args.cohorts * args.n, rng), setting, rng)
+    models, levels = fit_models(train, setting, args.models, rng, C=args.C)
+    if len(models) < min(args.eval_models, args.models):
+        print(f"[warn] only {len(models)} models passed the {setting.model_method} filter", flush=True)
     P, MU = predict_needs(models, levels, pool, setting)
     pool_rmse = float(np.sqrt(np.mean((MU - pool["expected_need"].to_numpy())**2)))
     print(f"[start] {setting.tag()} n={args.n} k={args.k} cohorts={args.cohorts} models={len(models)} "
@@ -202,7 +243,8 @@ def main():
     for c in range(args.cohorts):
         rows = slice(c * args.n, (c + 1) * args.n)
         jobs.append(delayed(solve_cohort)(c, pool.iloc[rows].reset_index(drop=True), P[:, rows], MU[:, rows],
-                                          args.k, args.eval_models, args.lp_solver))
+                                          args.k, args.eval_models, args.lp_solver, binary=setting.rule != "count",
+                                          scaled=setting.rule == "count"))
     with parallel_config(backend="loky", inner_max_num_threads=1):
         results = Parallel(n_jobs=args.n_jobs)(jobs)
     df = pd.DataFrame([r for rows, _ in results for r in rows])

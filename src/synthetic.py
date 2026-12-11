@@ -21,9 +21,24 @@ have more needy people than the resource reaches (everyone selected has need
   count        integer 0..bound, h ~ Binomial(bound, sigmoid(x_0 + x_1 + shift_g)),
                mu = bound * sigmoid(...) is fractional (the DP needs rounding)
 
+Noise knobs (Kshitij, 8 Dec): `feature_noise` adds N(0, sigma^2) measurement
+error to every feature the MODEL sees (training and evaluation; the true need
+still follows the clean features), `label_noise` flips (binary) or resamples
+(count) a share of the training labels. Both make the predictions worse in a
+controlled way.
+
 Models: logistic regression on the features (never the group unless asked) fit
-on a training sample, then refit on `models` bootstrap resamples to give a
-Rashomon-style set of predictions. For binary need the qualification
+on a training sample, then a Rashomon-style set of `models` predictions made
+by one of the four model-generation methods of the allocation-multiplicity
+paper (`model_method`):
+  bootstrap  refit on bootstrap resamples of the training sample (default)
+  perturb    perturb the fitted coefficients with Gaussian noise and keep the
+             models whose validation log-loss is within 0.01 of the fit
+  sgd        stochastic gradient descent with a different data order per
+             seed, one model per epoch after a burn-in, 0.01 filter measured
+             from the best SGD model (the paper's per-method reference)
+  subsets    refit on random feature subsets, same 0.01 filter (only
+             meaningful with d > 2; with d = 2 nearly every subset fails) For binary need the qualification
 probability p = P(h >= 1) and the expected need mu coincide; for counts a
 multinomial logistic regression gives both.
 
@@ -36,9 +51,12 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import brentq
 from scipy.stats import norm
-from sklearn.linear_model import LogisticRegression
+from sklearn.linear_model import LogisticRegression, SGDClassifier
+from sklearn.metrics import log_loss
 
 RULES = ("feature", "linear", "coin", "group_shift", "noisy", "logit", "count")
+MODEL_METHODS = ("bootstrap", "perturb", "sgd", "subsets")
+RASHOMON_EPS = 0.01   # validation log-loss slack of the paper
 
 
 @dataclass
@@ -53,6 +71,9 @@ class Setting:
     bound: int = 5                 # count: maximum need
     shift: tuple = (0.0, 0.0)      # count: added to the linear index per group
     include_group: bool = False    # give the model the group as a feature
+    feature_noise: float = 0.0     # sd of measurement error on the model's features
+    label_noise: float = 0.0       # share of training labels flipped / resampled
+    model_method: str = "bootstrap"
 
     def tag(self):
         parts = [self.rule, f"d-{self.d}", f"q-{self.q:g}"]
@@ -68,6 +89,12 @@ class Setting:
             parts.append(f"bound-{self.bound}_shift-{self.shift[0]:g}-{self.shift[1]:g}")
         if self.include_group:
             parts.append("withgroup")
+        if self.feature_noise:
+            parts.append(f"noise-{self.feature_noise:g}")
+        if self.label_noise:
+            parts.append(f"lnoise-{self.label_noise:g}")
+        if self.model_method != "bootstrap":
+            parts.append(f"method-{self.model_method}")
         return "_".join(parts)
 
 
@@ -133,23 +160,155 @@ def feature_matrix(frame, setting):
     return X
 
 
-def fit_bootstrap_models(train, setting, models, rng, C=1.0):
-    """Fit `models` logistic regressions on bootstrap resamples of `train`.
-    Returns a list of fitted sklearn models and the integer need levels they
-    predict over (0/1 for binary rules, 0..bound for counts)."""
+def observe(frame, setting, rng):
+    """The frame as the MODEL sees it: features with measurement error added
+    (expected_need, true_need and p_true untouched)."""
+    if not setting.feature_noise:
+        return frame
+    out = frame.copy()
+    cols = [c for c in frame.columns if c.startswith("x_")]
+    out[cols] = frame[cols].to_numpy(float) + setting.feature_noise * rng.standard_normal((len(frame), len(cols)))
+    return out
+
+
+def noisy_labels(y, setting, rng):
+    """Training labels with a share `label_noise` flipped (binary) or redrawn uniformly (count)."""
+    if not setting.label_noise:
+        return y
+    y = y.copy()
+    hit = rng.random(len(y)) < setting.label_noise
+    if setting.rule == "count":
+        y[hit] = rng.integers(0, setting.bound + 1, hit.sum())
+    else:
+        y[hit] = 1 - y[hit]
+    return y
+
+
+def _levels(setting):
+    return np.arange(setting.bound + 1) if setting.rule == "count" else np.array([0, 1])
+
+
+class SubsetModel:
+    """A fitted classifier on a subset of the feature columns."""
+
+    def __init__(self, clf, columns):
+        self.clf, self.columns = clf, list(columns)
+        self.classes_ = clf.classes_
+
+    def predict_proba(self, X):
+        return self.clf.predict_proba(X[:, self.columns])
+
+
+def _val_loss(clf, X, y, levels):
+    proba = np.zeros((len(y), len(levels)))
+    proba[:, np.searchsorted(levels, clf.classes_)] = clf.predict_proba(X)
+    return log_loss(y, np.clip(proba, 1e-12, 1), labels=levels)
+
+
+def fit_models(train, setting, models, rng, C=1.0):
+    """`models` fitted classifiers by setting.model_method (see module doc) and
+    the integer need levels they predict over. Label noise is applied to the
+    training labels here."""
     X = feature_matrix(train, setting)
-    y = train["true_need"].to_numpy(int)
-    levels = np.arange(setting.bound + 1) if setting.rule == "count" else np.array([0, 1])
+    y = noisy_labels(train["true_need"].to_numpy(int), setting, rng)
+    levels = _levels(setting)
+    method = setting.model_method
+    if method == "bootstrap":
+        return _bootstrap(X, y, models, rng, C), levels
+    # the other three need a validation split for the Rashomon filter
+    perm = rng.permutation(len(y))
+    cut = int(0.8 * len(y))
+    Xf, yf, Xv, yv = X[perm[:cut]], y[perm[:cut]], X[perm[cut:]], y[perm[cut:]]
+    base = LogisticRegression(C=C, max_iter=1000).fit(Xf, yf)
+    best = _val_loss(base, Xv, yv, levels)
+    if method == "perturb":
+        fitted = _perturb(base, Xv, yv, levels, best, models, rng)
+    elif method == "sgd":
+        fitted = _sgd(Xf, yf, Xv, yv, levels, best, models, rng, C)
+    elif method == "subsets":
+        fitted = _subsets(Xf, yf, Xv, yv, levels, best, models, rng, C, setting)
+    else:
+        raise ValueError(f"model_method must be one of {MODEL_METHODS}")
+    return fitted, levels
+
+
+def fit_bootstrap_models(train, setting, models, rng, C=1.0):
+    """Kept for the older callers: the bootstrap method."""
+    return fit_models(train, Setting(**{**setting.__dict__, "model_method": "bootstrap"}), models, rng, C)
+
+
+def _bootstrap(X, y, models, rng, C):
     fitted = []
     for _ in range(models):
-        idx = rng.integers(0, len(train), len(train))
+        idx = rng.integers(0, len(y), len(y))
         Xb, yb = X[idx], y[idx]
         if len(np.unique(yb)) < 2:               # degenerate resample; draw again
             continue
         clf = LogisticRegression(C=C, max_iter=1000)
         clf.fit(Xb, yb)
         fitted.append(clf)
-    return fitted, levels
+    return fitted
+
+
+def _perturb(base, Xv, yv, levels, best, models, rng):
+    """Gaussian noise on the coefficients, scale halved until enough perturbed
+    models pass the validation filter (the paper's weight-perturbation method,
+    without the adversarial direction)."""
+    from copy import deepcopy
+    scale = 1.0
+    for _ in range(8):
+        fitted = []
+        for _ in range(10 * models):
+            clf = deepcopy(base)
+            clf.coef_ = base.coef_ + scale * np.abs(base.coef_).mean() * rng.standard_normal(base.coef_.shape)
+            clf.intercept_ = base.intercept_ + scale * np.abs(base.coef_).mean() * rng.standard_normal(base.intercept_.shape)
+            if _val_loss(clf, Xv, yv, levels) <= best + RASHOMON_EPS:
+                fitted.append(clf)
+            if len(fitted) >= models:
+                return fitted
+        if len(fitted) >= models // 2:   # acceptance is fine, just unlucky
+            return fitted
+        scale /= 2                        # too wide: shrink and retry
+    return fitted
+
+
+def _sgd(Xf, yf, Xv, yv, levels, best, models, rng, C, epochs=40, burn_in=10):
+    """One SGD run per seed with its own shuffling; the model after each epoch
+    past the burn-in is a candidate (the paper's shuffled-data-order method).
+    As in the paper the slack is measured from the best model OF THIS METHOD:
+    on sharp rules the near-separable logistic fit is out of SGD's reach."""
+    from copy import deepcopy
+    candidates = []
+    for _ in range(max(5, -(-models // (epochs - burn_in)) * 2)):
+        clf = SGDClassifier(loss="log_loss", alpha=1.0 / (C * len(yf)), max_iter=1, tol=None, learning_rate="constant",
+                            eta0=0.1, shuffle=True, random_state=int(rng.integers(0, 2**31)), warm_start=True)
+        for epoch in range(epochs):
+            clf.fit(Xf, yf)
+            if epoch >= burn_in:
+                candidates.append((_val_loss(clf, Xv, yv, levels), deepcopy(clf)))
+    reference = min(loss for loss, _ in candidates)
+    kept = [clf for loss, clf in candidates if loss <= reference + RASHOMON_EPS]
+    if len(kept) > models:
+        kept = [kept[i] for i in sorted(rng.choice(len(kept), models, replace=False))]
+    return kept
+
+
+def _subsets(Xf, yf, Xv, yv, levels, best, models, rng, C, setting):
+    """Random feature subsets (the group column, if given, is always kept);
+    refit and keep those within the validation slack."""
+    d = Xf.shape[1] - (1 if setting.include_group else 0)
+    fixed = [d] if setting.include_group else []
+    fitted = []
+    for _ in range(20 * models):
+        size = int(rng.integers(max(1, d // 2), d + 1))
+        cols = sorted(rng.choice(d, size, replace=False).tolist()) + fixed
+        clf = LogisticRegression(C=C, max_iter=1000).fit(Xf[:, cols], yf)
+        model = SubsetModel(clf, cols)
+        if _val_loss(model, Xv, yv, levels) <= best + RASHOMON_EPS:
+            fitted.append(model)
+        if len(fitted) >= models:
+            break
+    return fitted
 
 
 def predict_needs(models, levels, frame, setting):

@@ -40,14 +40,19 @@ def parse_tag(tag):
     for key, pat in (("d", r"d-(\d+)"), ("q", r"q-([\d.]+)"), ("rate", r"rate-([\d.]+)"), ("eta", r"eta-([\d.]+)"),
                      ("scale", r"scale-([\d.]+)"), ("bound", r"bound-(\d+)"), ("train", r"train-(\d+)"),
                      ("n", r"_n-(\d+)"), ("k", r"_k-(\d+)"), ("cohorts", r"cohorts-(\d+)"), ("models", r"models-(\d+)"),
-                     ("C", r"_C-([\d.]+)"), ("thr", r"thr-(\d+)")):
+                     ("C", r"_C-([\d.]+)"), ("thr", r"thr-(\d+)"), ("noise", r"(?<![a-z])noise-([\d.]+)"),
+                     ("lnoise", r"lnoise-([\d.]+)")):
         m = re.search(pat, rest)
         if m:
             out[key] = float(m.group(1))
+    out.setdefault("noise", 0.0)
+    out.setdefault("lnoise", 0.0)
+    m = re.search(r"method-([a-z]+)", rest)
+    out["method"] = m.group(1) if m else "bootstrap"
     m = re.search(r"rates-([\d.]+)-([\d.]+)", rest)
     if m:
         out["rate_0"], out["rate_1"] = float(m.group(1)), float(m.group(2))
-    m = re.search(r"shift-([\d.]+)-([\d.]+)", rest)
+    m = re.search(r"shift-(-?[\d.]+)-(-?[\d.]+)", rest)
     if m:
         out["shift_0"], out["shift_1"] = float(m.group(1)), float(m.group(2))
     return out
@@ -67,6 +72,20 @@ def summarise_run(path, prefix):
         row[f"utility_{a}_pred"] = pred["utility"].mean()[a]
         row[f"seconds_{a}"] = pred["seconds"].mean()[a]
     row["given_gap_Approx_minus_DP"] = (pred["disparity_given"].mean()["Approx"] - pred["disparity_given"].mean()["DP"])
+    if "Binary0" in pred["absolute_disparity"].mean():        # LLDAV2 Proposition 2 (binary rules only)
+        row["Binary0_true"] = truth["absolute_disparity"].mean()["Binary0"]
+        row["Binary0_pred"] = pred["absolute_disparity"].mean()["Binary0"]
+        row["Binary0r2_pred"] = pred["absolute_disparity"].mean()["Binary0-r2"]
+        row["seconds_Binary0"] = pred["seconds"].mean()["Binary0"]
+    if "DP-x10" in pred["absolute_disparity"].mean():
+        row["DPx10_true"] = truth["absolute_disparity"].mean()["DP-x10"]
+        row["DPx10_pred"] = pred["absolute_disparity"].mean()["DP-x10"]
+        row["seconds_DPx10"] = pred["seconds"].mean()["DP-x10"]
+    mult_path = path.with_name(path.name.replace(prefix, "multiplicity_", 1))
+    if mult_path.exists():
+        mult = pd.read_csv(mult_path).groupby("algorithm")["pairwise_difference"].mean()
+        for a in ("DP", "Approx"):
+            row[f"pairwise_difference_{a}"] = mult.get(a, np.nan)
     row["rmse_expected"] = df.loc[df["model"] > 0, "rmse_expected"].mean()
     row["rmse_realised"] = df.loc[df["model"] > 0, "rmse_realised"].mean()
     row["utility_OPT_true"] = truth["utility"].mean()["OPT"]
@@ -118,7 +137,8 @@ def _lines(ax, sub, x, title, xlabel, oracle=True, given=False):
 def figures(table, plt):
     out = SYN / "figures"
     out.mkdir(exist_ok=True)
-    base = table[(table.get("train", 2000) == 2000) & (table["n"] == 250)] if "train" in table else table
+    clean = (table["noise"] == 0) & (table["lnoise"] == 0) & (table["method"] == "bootstrap")
+    base = table[clean & (table.get("train", 2000) == 2000) & (table["n"] == 250)] if "train" in table else table[clean]
     # ---- B: group split
     panels = [("linear", dict(rate=0.1), "linear, rate 0.1"), ("linear", dict(rate=0.05), "linear, rate 0.05"),
               ("group_shift", dict(rate_0=0.05, rate_1=0.15, withgroup=False), "group_shift 0.05/0.15"),
@@ -339,6 +359,73 @@ def figures(table, plt):
         fig.tight_layout(); fig.savefig(out / "compare_vs_opt.png", dpi=150); plt.close(fig)
 
 
+def noise_figures(table, plt):
+    """H: prediction error made by feature / label noise (Kshitij, 8 Dec); I: model-generation methods."""
+    out = SYN / "figures"
+    std = (table["n"] == 250) & (table.get("train", 2000) == 2000) & (table["method"] == "bootstrap") & (table["q"] == 0.5)
+    rows = [("group_shift", dict(rate_0=0.05, rate_1=0.15, withgroup=True), "binary need: group_shift 0.05/0.15, model told the group"),
+            ("count", dict(bound=2, shift_0=-2.0, shift_1=-1.0, withgroup=True), "need 0/1/2: count bound 2, index shifted -2 / -1, model told the group")]
+    cols = [("noise", "lnoise", "sd of measurement noise on the features"), ("lnoise", "noise", "share of training labels flipped / redrawn")]
+    fig, axes = plt.subplots(2, 2, figsize=(11, 7.6))
+    for i, (rule, cond, title) in enumerate(rows):
+        sub = table[std & (table["rule"] == rule)]
+        for key, val in cond.items():
+            sub = sub[sub[key] == val]
+        for j, (x, other, xlabel) in enumerate(cols):
+            ax = axes[i][j]
+            s2 = sub[sub[other] == 0].drop_duplicates(x).sort_values(x)
+            if not len(s2):
+                continue
+            pos = np.arange(len(s2))          # equal spacing: the noise levels are 0, 0.5, 1, 2, 4
+            for a in ("OPT", "DP", "Approx"):
+                ax.plot(pos, s2[f"{a}_pred"], marker="o", ms=4, lw=2, color=COLOR[a], label=f"{a} on predictions")
+            if "DPx10_pred" in s2 and s2["DPx10_pred"].notna().any():
+                ax.plot(pos, s2["DPx10_pred"], marker="^", ms=4, lw=1.5, ls="-.", color="#6a3d9a", label="DP on rint(10 x predicted need)")
+            if "Binary0r2_pred" in s2 and s2["Binary0r2_pred"].notna().any():
+                ax.plot(pos, s2["Binary0r2_pred"], marker="s", ms=4, lw=1.5, ls="-.", color="#2ca02c", label="Binary0 (eps=0, p rounded to 0.01)")
+            ax.plot(pos, s2["DP_h"], ls="--", lw=1.5, color=COLOR["oracle"], label="hindsight oracle (DP on h)")
+            ax.plot(pos, s2["OPT"], ls=":", lw=1.5, color=COLOR["OPT"], label="OPT on true p")
+            ax.set_xticks(pos)
+            ax.set_xticklabels([f"{v:g}\n(RMSE {r:.2f})" for v, r in zip(s2[x], s2["rmse_expected"])], fontsize=8)
+            ax.set_ylim(bottom=0)
+            ax.set_xlabel(xlabel)
+            ax.set_title(title, fontsize=9.5)
+            ax.grid(alpha=0.25)
+            if j == 0:
+                ax.set_ylabel("mean true disparity")
+    axes[0][0].legend(fontsize=7.5)
+    axes[1][0].legend(fontsize=7.5)
+    fig.suptitle("Prediction error from noisy data: true disparity against the noise level (x labels show the resulting RMSE of the predicted need)", fontsize=10)
+    fig.tight_layout(); fig.savefig(out / "stepH_noise.png", dpi=150); plt.close(fig)
+
+    # ---- I: model-generation methods
+    picks = [("group_shift", dict(rate_0=0.05, rate_1=0.15, withgroup=True, d=2), "binary, group_shift 0.05/0.15 with group"),
+             ("count", dict(bound=2, shift_0=-2.0, shift_1=-1.0, withgroup=True, d=2), "need 0/1/2, count bound 2, shift -2 / -1"),
+             ("linear", dict(rate=0.05, d=6), "binary, linear rate 0.05, d = 6")]
+    fig, axes = plt.subplots(1, len(picks), figsize=(4.2 * len(picks), 4.4))
+    for ax, (rule, cond, title) in zip(axes, picks):
+        sub = table[(table["n"] == 250) & (table["noise"] == 0) & (table["lnoise"] == 0) & (table["rule"] == rule)
+                    & (table["q"] == 0.5) & (table["train"] == 2000)]
+        for key, val in cond.items():
+            sub = sub[sub[key] == val]
+        order = [m for m in ("bootstrap", "perturb", "sgd", "subsets") if m in set(sub["method"])]
+        sub = sub.drop_duplicates("method").set_index("method").loc[order]
+        x = np.arange(len(order)); w = 0.26
+        for i, a in enumerate(("OPT", "DP", "Approx")):
+            bars = ax.bar(x + (i - 1) * w, sub[f"{a}_pred"], w, color=COLOR[a], label=a)
+            for b, v in zip(bars, sub[f"{a}_pred"]):
+                ax.text(b.get_x() + b.get_width() / 2, v, f"{v:.3f}", ha="center", va="bottom", fontsize=7)
+        ax.axhline(sub["DP_h"].mean(), ls="--", color=COLOR["oracle"], lw=1, label="hindsight oracle")
+        ax.set_xticks(x)
+        ax.set_xticklabels([f"{m}\nRMSE {r:.3f}\ndisagreement {pdiff:.2f}" for m, r, pdiff in
+                            zip(order, sub["rmse_expected"], sub["pairwise_difference_DP"])], fontsize=7.5)
+        ax.set_title(title, fontsize=9.5); ax.grid(axis="y", alpha=0.25)
+        ax.set_ylim(0, ax.get_ylim()[1] * 1.3)          # room for the value labels and the legend
+    axes[0].set_ylabel("mean true disparity on predictions"); axes[0].legend(fontsize=8, loc="upper right")
+    fig.suptitle("Four ways of generating the model pool (allocation-multiplicity paper); 'disagreement' = mean pairwise difference of the DP allocations across models", fontsize=9.5)
+    fig.tight_layout(); fig.savefig(out / "stepI_model_methods.png", dpi=150); plt.close(fig)
+
+
 def main():
     table = build_table()
     cols = ["tag", "rmse_expected", "OPT", "DP_h", "Approx_h", "Approx_mu", "OPT_pred", "DP_pred", "Approx_pred", "seconds_DP", "seconds_Approx"]
@@ -352,6 +439,7 @@ def main():
         print("matplotlib not available: table only", file=sys.stderr)
         return
     figures(table, plt)
+    noise_figures(table, plt)
     print(f"figures -> {SYN / 'figures'}")
 
 
