@@ -6,6 +6,7 @@ setting columns and writes
 
   data/results/synthetic/tables/all_settings.csv   one row per run
   data/results/synthetic/figures/step{B..F}_*.png  one figure per plan step
+  data/results/synthetic/figures/expected_*.png    --needs expected sweeps (n at fixed k, k/n at fixed n)
 
 Columns per run: mean true disparity of OPT / DP / Approx on the truth and on
 the predictions, the hindsight oracle (DP on realised h), utilities, seconds,
@@ -24,7 +25,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parent.parent
 SYN = ROOT / "data" / "results" / "synthetic"
 STU = ROOT / "data" / "results" / "student"
-COLOR = {"OPT": "#7f7f7f", "DP": "#1f5fbf", "Approx": "#e0812a", "oracle": "#222222"}
+COLOR = {"OPT": "#7f7f7f", "DP": "#1f5fbf", "Approx": "#e0812a", "MILP": "#2a9d5c", "oracle": "#222222"}
 
 
 def parse_tag(tag):
@@ -41,12 +42,14 @@ def parse_tag(tag):
                      ("scale", r"scale-([\d.]+)"), ("bound", r"bound-(\d+)"), ("train", r"train-(\d+)"),
                      ("n", r"_n-(\d+)"), ("k", r"_k-(\d+)"), ("cohorts", r"cohorts-(\d+)"), ("models", r"models-(\d+)"),
                      ("C", r"_C-([\d.]+)"), ("thr", r"thr-(\d+)"), ("noise", r"(?<![a-z])noise-([\d.]+)"),
-                     ("lnoise", r"lnoise-([\d.]+)")):
+                     ("lnoise", r"lnoise-([\d.]+)"), ("k_frac", r"_k-frac-([\d.]+)"), ("milp_tl", r"milp-tl-([\d.]+)")):
         m = re.search(pat, rest)
         if m:
             out[key] = float(m.group(1))
     out.setdefault("noise", 0.0)
     out.setdefault("lnoise", 0.0)
+    out.setdefault("models", 0.0)
+    out["needs"] = "expected" if "_needs-expected" in rest else "realised"
     m = re.search(r"method-([a-z]+)", rest)
     out["method"] = m.group(1) if m else "bootstrap"
     m = re.search(r"rates-([\d.]+)-([\d.]+)", rest)
@@ -59,28 +62,53 @@ def parse_tag(tag):
 
 
 def summarise_run(path, prefix):
+    """One row per run. Truth columns: OPT, DP_h (DP on realised h), Approx_h, DP_mu, Approx_mu, MILP_mu,
+    Binary0_true, seconds_<alg>_true. Prediction columns (_pred) only when the run had models.
+    In --needs expected runs the DP ran on the expected need itself, so its mean goes to DP_mu."""
     df = pd.read_csv(path)
     tag = path.stem[len(prefix):]
     row = parse_tag(tag)
+    row["k"] = float(df["k"].iloc[0])
+    expected = row["needs"] == "expected"
+    has_pred = bool((df["model"] > 0).any())
     truth = df[df["model"] == 0].groupby("algorithm")
+    t_disp, t_util, t_sec = (truth[c].mean() for c in ("absolute_disparity", "utility", "seconds"))
+    names = {"OPT": "OPT", "DP": "DP_mu" if expected else "DP_h", "Approx-h": "Approx_h", "DP-mu": "DP_mu",
+             "Approx": "Approx_mu", "MILP": "MILP_mu", "Binary0": "Binary0_true", "Binary0-r2": "Binary0r2_true", "DP-x10": "DPx10_true"}
+    for a, name in names.items():
+        if a in t_disp:
+            row[name] = t_disp[a]
+            row[f"seconds_{name}_true"] = t_sec[a]
+    row["utility_OPT_true"] = t_util.get("OPT", np.nan)
+    if "MILP" in t_disp:
+        m = df[(df["model"] == 0) & (df["algorithm"] == "MILP")]
+        row["MILP_splits"] = m["splits_total"].mean()
+        row["MILP_timeout_share"] = float((m["splits_timed_out"] > 0).mean())
+        row["MILP_infeasible_share"] = float((m["status"] == "infeasible").mean())
+    opt = df[df["algorithm"] == "OPT"]
+    excl = (opt["k_0"] == 0) | (opt["k_1"] == 0)       # disparity undefined -> dropped from the OPT means above
+    row["OPT_excludes_group_true"] = float(excl[opt["model"] == 0].mean())
+    row["fallbacks"] = int(df.get("fallback_impl", pd.Series(dtype=bool)).fillna(False).astype(bool).sum())
+    if not has_pred:
+        return row
     pred = df[df["model"] > 0].groupby("algorithm")
-    for a, name in (("OPT", "OPT"), ("DP", "DP_h"), ("Approx-h", "Approx_h"), ("DP-mu", "DP_mu"), ("Approx", "Approx_mu")):
-        row[name] = truth["absolute_disparity"].mean()[a]
-    for a in ("OPT", "DP", "Approx"):
-        row[f"{a}_pred"] = pred["absolute_disparity"].mean()[a]
-        row[f"{a}_pred_sd"] = pred["absolute_disparity"].std()[a]
-        row[f"utility_{a}_pred"] = pred["utility"].mean()[a]
-        row[f"seconds_{a}"] = pred["seconds"].mean()[a]
-    row["given_gap_Approx_minus_DP"] = (pred["disparity_given"].mean()["Approx"] - pred["disparity_given"].mean()["DP"])
-    if "Binary0" in pred["absolute_disparity"].mean():        # LLDAV2 Proposition 2 (binary rules only)
-        row["Binary0_true"] = truth["absolute_disparity"].mean()["Binary0"]
-        row["Binary0_pred"] = pred["absolute_disparity"].mean()["Binary0"]
-        row["Binary0r2_pred"] = pred["absolute_disparity"].mean()["Binary0-r2"]
-        row["seconds_Binary0"] = pred["seconds"].mean()["Binary0"]
-    if "DP-x10" in pred["absolute_disparity"].mean():
-        row["DPx10_true"] = truth["absolute_disparity"].mean()["DP-x10"]
-        row["DPx10_pred"] = pred["absolute_disparity"].mean()["DP-x10"]
-        row["seconds_DPx10"] = pred["seconds"].mean()["DP-x10"]
+    p_disp, p_sd, p_util, p_sec, p_given = (pred["absolute_disparity"].mean(), pred["absolute_disparity"].std(),
+                                            pred["utility"].mean(), pred["seconds"].mean(), pred["disparity_given"].mean())
+    for a in ("OPT", "DP", "Approx", "MILP"):
+        if a in p_disp:
+            row[f"{a}_pred"] = p_disp[a]
+            row[f"{a}_pred_sd"] = p_sd[a]
+            row[f"utility_{a}_pred"] = p_util[a]
+            row[f"seconds_{a}"] = p_sec[a]
+    if "Approx" in p_given and "DP" in p_given:
+        row["given_gap_Approx_minus_DP"] = p_given["Approx"] - p_given["DP"]
+    if "Binary0" in p_disp:        # LLDAV2 Proposition 2 (binary rules only)
+        row["Binary0_pred"] = p_disp["Binary0"]
+        row["Binary0r2_pred"] = p_disp["Binary0-r2"]
+        row["seconds_Binary0"] = p_sec["Binary0"]
+    if "DP-x10" in p_disp:
+        row["DPx10_pred"] = p_disp["DP-x10"]
+        row["seconds_DPx10"] = p_sec["DP-x10"]
     mult_path = path.with_name(path.name.replace(prefix, "multiplicity_", 1))
     if mult_path.exists():
         mult = pd.read_csv(mult_path).groupby("algorithm")["pairwise_difference"].mean()
@@ -88,23 +116,20 @@ def summarise_run(path, prefix):
             row[f"pairwise_difference_{a}"] = mult.get(a, np.nan)
     row["rmse_expected"] = df.loc[df["model"] > 0, "rmse_expected"].mean()
     row["rmse_realised"] = df.loc[df["model"] > 0, "rmse_realised"].mean()
-    row["utility_OPT_true"] = truth["utility"].mean()["OPT"]
-    row["cost_DP"] = row["DP_pred"] - row["DP_h"]
-    row["cost_Approx"] = row["Approx_pred"] - row["DP_h"]
-    row["cost_DP_cm"] = row["DP_pred"] - row["DP_mu"]          # against the conditional-mean oracle
-    row["cost_Approx_cm"] = row["Approx_pred"] - row["Approx_mu"]
+    row["cost_DP"] = row.get("DP_pred", np.nan) - row.get("DP_h", np.nan)
+    row["cost_Approx"] = row.get("Approx_pred", np.nan) - row.get("DP_h", np.nan)
+    row["cost_DP_cm"] = row.get("DP_pred", np.nan) - row.get("DP_mu", np.nan)          # against the conditional-mean oracle
+    row["cost_Approx_cm"] = row.get("Approx_pred", np.nan) - row.get("Approx_mu", np.nan)
     # how far each allocation's group split sits from OPT's (same cohort and model)
     piv = df[df["model"] > 0].pivot_table(index=["cohort", "model"], columns="algorithm", values=["k_0", "disparity_given"])
     for a in ("OPT", "DP", "Approx"):
-        row[f"k0_{a}_pred"] = piv["k_0"][a].mean()
-        row[f"given_{a}_pred"] = piv["disparity_given"][a].mean()
+        if a in piv["k_0"]:
+            row[f"k0_{a}_pred"] = piv["k_0"][a].mean()
+            row[f"given_{a}_pred"] = piv["disparity_given"][a].mean()
     for a in ("DP", "Approx"):
-        row[f"split_dist_{a}"] = (piv["k_0"][a] - piv["k_0"]["OPT"]).abs().mean()
-    opt = df[df["algorithm"] == "OPT"]
-    excl = (opt["k_0"] == 0) | (opt["k_1"] == 0)       # disparity undefined -> dropped from the OPT means above
-    row["OPT_excludes_group_true"] = float(excl[opt["model"] == 0].mean())
+        if a in piv["k_0"]:
+            row[f"split_dist_{a}"] = (piv["k_0"][a] - piv["k_0"]["OPT"]).abs().mean()
     row["OPT_excludes_group_pred"] = float(excl[opt["model"] > 0].mean())
-    row["fallbacks"] = int(df.get("fallback_impl", pd.Series(dtype=bool)).fillna(False).astype(bool).sum())
     # per-cohort model spread of the approximation on predictions (step D)
     ap = df[(df["model"] > 0) & (df["algorithm"] == "Approx")].groupby("cohort")["absolute_disparity"]
     row["Approx_pred_within_cohort_sd"] = ap.std().mean()
@@ -137,6 +162,7 @@ def _lines(ax, sub, x, title, xlabel, oracle=True, given=False):
 def figures(table, plt):
     out = SYN / "figures"
     out.mkdir(exist_ok=True)
+    table = table[table["needs"] == "realised"]
     clean = (table["noise"] == 0) & (table["lnoise"] == 0) & (table["method"] == "bootstrap")
     base = table[clean & (table.get("train", 2000) == 2000) & (table["n"] == 250)] if "train" in table else table[clean]
     # ---- B: group split
@@ -362,6 +388,7 @@ def figures(table, plt):
 def noise_figures(table, plt):
     """H: prediction error made by feature / label noise (Kshitij, 8 Dec); I: model-generation methods."""
     out = SYN / "figures"
+    table = table[table["needs"] == "realised"]
     std = (table["n"] == 250) & (table.get("train", 2000) == 2000) & (table["method"] == "bootstrap") & (table["q"] == 0.5)
     rows = [("group_shift", dict(rate_0=0.05, rate_1=0.15, withgroup=True), "binary need: group_shift 0.05/0.15, model told the group"),
             ("count", dict(bound=2, shift_0=-2.0, shift_1=-1.0, withgroup=True), "need 0/1/2: count bound 2, index shifted -2 / -1, model told the group")]
@@ -426,11 +453,78 @@ def noise_figures(table, plt):
     fig.tight_layout(); fig.savefig(out / "stepI_model_methods.png", dpi=150); plt.close(fig)
 
 
+SWEEP_ALGS = (("OPT", "OPT"), ("DP_mu", "DP"), ("Approx_mu", "Approx"), ("MILP_mu", "MILP"))
+SWEEP_RULES = (("group_shift", "binary need 0/1 (group_shift {rate_0:g} / {rate_1:g})"), ("logit", "continuous need mu = p (logit, rate {rate:g})"),
+               ("count", "need in [0, {bound:g}] (count, shift {shift_0:g} / {shift_1:g})"))
+
+
+def _rule_label(template, sub):
+    first = sub.iloc[0].to_dict()
+    try:
+        return template.format(**first)
+    except (KeyError, ValueError):
+        return template.split(" (")[0]
+
+
+def _sweep_grid(sub, x, xlabel, fname, title, plt):
+    """One row per rule, one column per group split q, last column seconds vs x (log scale)."""
+    out = SYN / "figures"
+    rules = [(r, lab) for r, lab in SWEEP_RULES if (sub["rule"] == r).any()]
+    qs = sorted(sub["q"].unique())
+    if not rules or not qs:
+        return
+    fig, axes = plt.subplots(len(rules), len(qs) + 1, figsize=(3.3 * (len(qs) + 1), 2.9 * len(rules) + 0.8), squeeze=False)
+    for i, (rule, template) in enumerate(rules):
+        label = _rule_label(template, sub[sub["rule"] == rule])
+        for j, q in enumerate(qs):
+            ax = axes[i][j]
+            s = sub[(sub["rule"] == rule) & (sub["q"] == q)].sort_values(x)
+            for col, name in SWEEP_ALGS:
+                if col in s and s[col].notna().any():
+                    ax.plot(s[x], s[col], marker="o", ms=4, lw=2, color=COLOR[name], label=name)
+            ax.set_title(f"{label}\nP(group 1) = {q:g}", fontsize=8.5)
+            ax.set_xlabel(xlabel); ax.grid(alpha=0.25)
+            if x == "n":
+                ax.set_xscale("log"); ax.set_xticks(sorted(s[x].unique())); ax.set_xticklabels([f"{v:g}" for v in sorted(s[x].unique())])
+        axes[i][0].set_ylabel("mean disparity on expected need")
+        ax = axes[i][-1]
+        s = sub[(sub["rule"] == rule) & (sub["q"] == 0.5)].sort_values(x)
+        for col, name in SWEEP_ALGS:
+            sec = f"seconds_{col}_true"
+            if sec in s and s[sec].notna().any():
+                ax.plot(s[x], s[sec], marker="o", ms=4, lw=2, color=COLOR[name], label=name)
+        ax.set_yscale("log"); ax.set_title("seconds per cohort, P(group 1) = 0.5", fontsize=8.5)
+        ax.set_xlabel(xlabel); ax.grid(alpha=0.25, which="both")
+        if x == "n":
+            ax.set_xscale("log"); ax.set_xticks(sorted(s[x].unique())); ax.set_xticklabels([f"{v:g}" for v in sorted(s[x].unique())])
+    axes[0][0].legend(fontsize=8, loc="best")
+    fig.suptitle(title, fontsize=11)
+    fig.tight_layout(); fig.savefig(out / fname, dpi=150); plt.close(fig)
+
+
+def sweep_figures(table, plt):
+    """Expected-need runs (no models): disparity of OPT / DP / Approx / MILP against n at fixed k, and against k/n at fixed n."""
+    exp = table[(table["needs"] == "expected") & table.get("cap", pd.Series(0, index=table.index)).fillna(0).eq(0)]
+    if not len(exp):
+        return
+    has_frac = "k_frac" in exp and exp["k_frac"].notna()
+    for k in sorted(exp.loc[~has_frac, "k"].dropna().unique()):
+        sub = exp[~has_frac & (exp["k"] == k)]
+        if sub["n"].nunique() > 1:
+            _sweep_grid(sub, "n", "cohort size n", f"expected_n_sweep_k-{int(k)}.png",
+                        f"Algorithms on the expected need, k = {int(k)} fixed, n varies ({int(sub['cohorts'].iloc[0])} cohorts per point)", plt)
+    for n in sorted(exp.loc[has_frac, "n"].dropna().unique()):
+        sub = exp[has_frac & (exp["n"] == n)]
+        if sub["k_frac"].nunique() > 1:
+            _sweep_grid(sub, "k_frac", "k / n", f"expected_k_sweep_n-{int(n)}.png",
+                        f"Algorithms on the expected need, n = {int(n)} fixed, k = share of n ({int(sub['cohorts'].iloc[0])} cohorts per point)", plt)
+
+
 def main():
     table = build_table()
-    cols = ["tag", "rmse_expected", "OPT", "DP_h", "Approx_h", "Approx_mu", "OPT_pred", "DP_pred", "Approx_pred", "seconds_DP", "seconds_Approx"]
-    with pd.option_context("display.width", 250, "display.max_rows", 500):
-        print(table[cols].round(3).to_string(index=False))
+    cols = ["tag", "rmse_expected", "OPT", "DP_h", "DP_mu", "Approx_mu", "MILP_mu", "OPT_pred", "DP_pred", "Approx_pred", "seconds_DP", "seconds_Approx_mu_true", "seconds_MILP_mu_true"]
+    with pd.option_context("display.width", 300, "display.max_rows", 500):
+        print(table[[c for c in cols if c in table]].round(3).to_string(index=False))
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -440,6 +534,7 @@ def main():
         return
     figures(table, plt)
     noise_figures(table, plt)
+    sweep_figures(table, plt)
     print(f"figures -> {SYN / 'figures'}")
 
 

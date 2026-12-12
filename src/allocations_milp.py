@@ -207,7 +207,9 @@ def solve_milp(groups, probabilities, needs, k, utility_requirement, *,
     smallest difference between two distinct achievable disparities (default
     4 / k^2 for integer needs, 0 for fractional ones, where ties do not occur
     in practice). Returns (selected indices, info) with the disparity, utility,
-    split count, solve time and the scipy status of the winning split;
+    split count (feasible splits), splits_total / splits_timed_out (every MILP
+    solve run, and how many of them stopped at the time limit), solve time and
+    the scipy status of the winning split;
     selected is None when no split is feasible (the DP's fallback case).
     tie_tol: disparities within this of the minimum count as tied (default
     min(1e-4, 1/k^2)). solver: "highs" (scipy) or "gurobi" (gurobipy).
@@ -235,14 +237,16 @@ def solve_milp(groups, probabilities, needs, k, utility_requirement, *,
         else:
             weight = 1e-9
     started = perf_counter()
-    results = []
+    results, statuses = [], []      # statuses: every MILP solve, incl. the tie-break re-solves
     for t in range(max(1, k - len(g1)), min(len(g0), k - 1) + 1):
         status, selected, disparity, utility = _split_milp(
             (g0, g1), probabilities, needs, k, t, utility_requirement,
             utility_weight=weight, time_limit=time_limit, solver=solver, utility_cap=utility_cap)
+        statuses.append(status)
         if selected is not None:
             results.append((disparity, utility, t, selected, status))
-    info = {"splits": len(results), "seconds": perf_counter() - started,
+    info = {"splits": len(results), "splits_total": len(statuses),
+            "splits_timed_out": sum(s == 1 for s in statuses), "seconds": perf_counter() - started,
             "tie_break": tie_break, "solver": solver}
     if not results:
         return None, {**info, "disparity": np.inf, "utility": 0.0, "status": None}
@@ -255,10 +259,12 @@ def solve_milp(groups, probabilities, needs, k, utility_requirement, *,
                 (g0, g1), probabilities, needs, k, t, utility_requirement,
                 max_disparity=best + tie_tol, time_limit=time_limit, solver=solver,
                 utility_cap=utility_cap)
+            statuses.append(status2)
             improved.append((disparity2, utility2, t, selected2, status2) if selected2 is not None
                             else (disparity, utility, t, selected, status))
         tied = improved
     disparity, utility, t, selected, status = max(tied, key=lambda r: r[1])
     info.update({"disparity": float(disparity), "utility": utility, "split": t,
-                 "status": status, "seconds": perf_counter() - started})
+                 "status": status, "seconds": perf_counter() - started,
+                 "splits_total": len(statuses), "splits_timed_out": sum(s == 1 for s in statuses)})
     return sorted(selected), info
