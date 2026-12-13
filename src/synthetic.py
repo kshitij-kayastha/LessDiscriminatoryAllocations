@@ -27,6 +27,14 @@ still follows the clean features), `label_noise` flips (binary) or resamples
 (count) a share of the training labels. Both make the predictions worse in a
 controlled way.
 
+`cap` (Shahin, 11 Dec): with cap = m at most m people of group 1 have any need
+(the m highest mu are kept, the rest set to 0), whatever n and k are. The fair
+optimum then gives group 1 a constant m slots however large k gets: the
+"unnatural" instance where one rounding mistake costs 1/m for good. cap = 0 is
+the default rule, where the needy count grows with n; a cap growing like sqrt n
+sits in between. `generate_pool` draws each cohort separately so the cap holds
+per cohort.
+
 Models: logistic regression on the features (never the group unless asked) fit
 on a training sample, then a Rashomon-style set of `models` predictions made
 by one of the four model-generation methods of the allocation-multiplicity
@@ -74,6 +82,7 @@ class Setting:
     feature_noise: float = 0.0     # sd of measurement error on the model's features
     label_noise: float = 0.0       # share of training labels flipped / resampled
     model_method: str = "bootstrap"
+    cap: int = 0                   # > 0: at most this many group-1 people have need (the "unnatural" instance)
 
     def tag(self):
         parts = [self.rule, f"d-{self.d}", f"q-{self.q:g}"]
@@ -95,6 +104,8 @@ class Setting:
             parts.append(f"lnoise-{self.label_noise:g}")
         if self.model_method != "bootstrap":
             parts.append(f"method-{self.model_method}")
+        if self.cap:
+            parts.append(f"cap-{self.cap}")
         return "_".join(parts)
 
 
@@ -137,6 +148,10 @@ def generate(setting, n, rng):
     else:  # count
         prob = _sigmoid(x[:, 0] + x[:, 1] + np.asarray(setting.shift, float)[group])
         mu = setting.bound * prob
+    if setting.cap:   # keep the cap highest-mu people of group 1 (random among ties); the rest get no need
+        g1 = np.flatnonzero(group == 1)
+        order = g1[np.lexsort((rng.random(len(g1)), -mu[g1]))]
+        mu[order[setting.cap:]] = 0.0
     if r == "count":
         h = rng.binomial(setting.bound, mu / setting.bound)
         p_true = 1 - (1 - mu / setting.bound) ** setting.bound
@@ -150,6 +165,17 @@ def generate(setting, n, rng):
     frame["true_need"] = h.astype(int)
     frame["p_true"] = p_true
     return frame
+
+
+def generate_pool(setting, n, cohorts, rng):
+    """cohorts x n people. Without a cap this is one draw of cohorts * n (same random
+    stream as before); with a cap each cohort is drawn on its own so the cap holds per cohort."""
+    if not setting.cap:
+        return generate(setting, cohorts * n, rng)
+    frames = [generate(setting, n, rng) for _ in range(cohorts)]
+    pool = pd.concat(frames, ignore_index=True)
+    pool["person_id"] = np.arange(len(pool))
+    return pool
 
 
 def feature_matrix(frame, setting):

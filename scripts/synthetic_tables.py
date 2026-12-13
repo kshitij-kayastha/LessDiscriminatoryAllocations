@@ -42,13 +42,15 @@ def parse_tag(tag):
                      ("scale", r"scale-([\d.]+)"), ("bound", r"bound-(\d+)"), ("train", r"train-(\d+)"),
                      ("n", r"_n-(\d+)"), ("k", r"_k-(\d+)"), ("cohorts", r"cohorts-(\d+)"), ("models", r"models-(\d+)"),
                      ("C", r"_C-([\d.]+)"), ("thr", r"thr-(\d+)"), ("noise", r"(?<![a-z])noise-([\d.]+)"),
-                     ("lnoise", r"lnoise-([\d.]+)"), ("k_frac", r"_k-frac-([\d.]+)"), ("milp_tl", r"milp-tl-([\d.]+)")):
+                     ("lnoise", r"lnoise-([\d.]+)"), ("k_frac", r"_k-frac-([\d.]+)"), ("milp_tl", r"milp-tl-([\d.]+)"),
+                     ("cap", r"_cap-(\d+)")):
         m = re.search(pat, rest)
         if m:
             out[key] = float(m.group(1))
     out.setdefault("noise", 0.0)
     out.setdefault("lnoise", 0.0)
     out.setdefault("models", 0.0)
+    out.setdefault("cap", 0.0)
     out["needs"] = "expected" if "_needs-expected" in rest else "realised"
     m = re.search(r"method-([a-z]+)", rest)
     out["method"] = m.group(1) if m else "bootstrap"
@@ -80,6 +82,10 @@ def summarise_run(path, prefix):
             row[name] = t_disp[a]
             row[f"seconds_{name}_true"] = t_sec[a]
     row["utility_OPT_true"] = t_util.get("OPT", np.nan)
+    t_k1 = truth["k_1"].mean()
+    for a, name in names.items():
+        if a in t_k1:
+            row[f"k1_{name}"] = t_k1[a]
     if "MILP" in t_disp:
         m = df[(df["model"] == 0) & (df["algorithm"] == "MILP")]
         row["MILP_splits"] = m["splits_total"].mean()
@@ -504,7 +510,7 @@ def _sweep_grid(sub, x, xlabel, fname, title, plt):
 
 def sweep_figures(table, plt):
     """Expected-need runs (no models): disparity of OPT / DP / Approx / MILP against n at fixed k, and against k/n at fixed n."""
-    exp = table[(table["needs"] == "expected") & table.get("cap", pd.Series(0, index=table.index)).fillna(0).eq(0)]
+    exp = table[(table["needs"] == "expected") & (table["cap"] == 0) & (table["models"] == 0)]
     if not len(exp):
         return
     has_frac = "k_frac" in exp and exp["k_frac"].notna()
@@ -518,6 +524,110 @@ def sweep_figures(table, plt):
         if sub["k_frac"].nunique() > 1:
             _sweep_grid(sub, "k_frac", "k / n", f"expected_k_sweep_n-{int(n)}.png",
                         f"Algorithms on the expected need, n = {int(n)} fixed, k = share of n ({int(sub['cohorts'].iloc[0])} cohorts per point)", plt)
+
+
+SQRT_CAP = {100: 5, 250: 8, 500: 11, 1000: 16}
+
+
+def cap_figures(table, plt):
+    """Natural vs unnatural instances: at most `cap` group-1 people have need (constant, or ~sqrt n) against the
+    default rule. Left: disparity; right: slots given to group 1 by the MILP (the constant-handful signature)."""
+    out = SYN / "figures"
+    exp = table[(table["needs"] == "expected") & (table["models"] == 0) & (table["q"] == 0.5)]
+    if not (exp["cap"] > 0).any():
+        return
+    rules = [(r, t) for r, t in SWEEP_RULES if ((exp["rule"] == r) & (exp["cap"] > 0)).any()]
+    variants = [("cap 0 (default: needy count grows with n)", lambda d: d["cap"] == 0, ":"),
+                ("cap ~ sqrt n (5, 8, 11, 16)", lambda d: d["cap"] == d["n"].map(SQRT_CAP), "--"),
+                ("cap 5 (constant)", lambda d: d["cap"] == 5, "-")]
+    algs = [("MILP_mu", "MILP"), ("Approx_mu", "Approx")]
+    for x, fixed_col, fixed_val, fname, xlabel in (("n", "k", 25.0, "expected_cap_n_sweep.png", "cohort size n (k = 25)"),
+                                                   ("k", "n", 250.0, "expected_cap_k_sweep.png", "resources k (n = 250)")):
+        sub = exp[exp[fixed_col] == fixed_val]
+        if x == "k":
+            sub = sub[sub["k_frac"].notna() | (sub["k"] == 25)].sort_values("k_frac", na_position="first")
+            sub = sub.drop_duplicates(["rule", "cap", "k"])
+        else:
+            sub = sub[sub["k_frac"].isna()]
+        fig, axes = plt.subplots(len(rules), 3, figsize=(12.5, 3.1 * len(rules) + 0.8), squeeze=False)
+        for i, (rule, template) in enumerate(rules):
+            r = sub[sub["rule"] == rule]
+            label = _rule_label(template, r)
+            for vname, mask, ls in variants:
+                d = r[mask(r)].sort_values(x)
+                if not len(d):
+                    continue
+                for col, name in algs:
+                    axes[i][0].plot(d[x], d[col], ls=ls, marker="o", ms=4, lw=2, color=COLOR[name], label=f"{name}, {vname}")
+                axes[i][1].plot(d[x], d["OPT"], ls=ls, marker="o", ms=4, lw=2, color=COLOR["OPT"], label=f"OPT, {vname}")
+                axes[i][2].plot(d[x], d["k1_MILP_mu"], ls=ls, marker="o", ms=4, lw=2, color=COLOR["MILP"], label=f"MILP, {vname}")
+                axes[i][2].plot(d[x], d["k1_OPT"], ls=ls, marker="s", ms=3, lw=1, color=COLOR["OPT"], label=f"OPT, {vname}")
+            axes[i][0].set_title(f"{label}: disparity of MILP and Approx", fontsize=8.5)
+            axes[i][1].set_title("disparity of OPT", fontsize=8.5)
+            axes[i][2].set_title("slots given to group 1", fontsize=8.5)
+            for ax in axes[i]:
+                ax.set_xlabel(xlabel); ax.grid(alpha=0.25)
+                if x == "n":
+                    ax.set_xscale("log"); ax.set_xticks([100, 250, 500, 1000]); ax.set_xticklabels(["100", "250", "500", "1000"])
+            axes[i][0].set_ylabel("mean disparity on expected need")
+        h0, l0 = axes[0][0].get_legend_handles_labels()
+        axes[0][1].legend(h0, l0, fontsize=6.5, loc="upper right"); axes[0][2].legend(fontsize=6.5, loc="best")
+        fig.suptitle("Natural vs unnatural instances: at most `cap` people of group 1 have need (P(group 1) = 0.5, 10 cohorts)", fontsize=11)
+        fig.tight_layout(); fig.savefig(out / fname, dpi=150); plt.close(fig)
+
+
+def milp_tl_figure(table, plt):
+    """MILP disparity and seconds against the per-split time limit (0 = exact) at n = 250, k = 25, q = 0.5."""
+    out = SYN / "figures"
+    sub = table[(table["needs"] == "expected") & (table["models"] == 0) & (table["cap"] == 0) & (table["n"] == 250)
+                & (table["k"] == 25) & (table["q"] == 0.5) & table["milp_tl"].notna() & table["k_frac"].isna()]
+    rules = [(r, t) for r, t in SWEEP_RULES if (sub["rule"] == r).sum() > 1]
+    if not rules:
+        return
+    fig, axes = plt.subplots(2, len(rules), figsize=(3.8 * len(rules), 6.2), squeeze=False)
+    for j, (rule, template) in enumerate(rules):
+        d = sub[sub["rule"] == rule].sort_values("milp_tl")
+        xs = np.arange(len(d)); labels = ["exact" if t == 0 else f"{t:g} s" for t in d["milp_tl"]]
+        axes[0][j].plot(xs, d["MILP_mu"], marker="o", ms=5, lw=2, color=COLOR["MILP"], label="MILP")
+        axes[0][j].axhline(d["Approx_mu"].mean(), ls="--", color=COLOR["Approx"], label="Approx (no limit)")
+        if d["DP_mu"].notna().any():
+            axes[0][j].axhline(d["DP_mu"].mean(), ls=":", color=COLOR["DP"], label="DP (exact)")
+        axes[1][j].plot(xs, d["seconds_MILP_mu_true"], marker="o", ms=5, lw=2, color=COLOR["MILP"], label="MILP")
+        axes[1][j].axhline(d["seconds_Approx_mu_true"].mean(), ls="--", color=COLOR["Approx"], label="Approx")
+        axes[1][j].set_yscale("log")
+        for ax, yl in ((axes[0][j], "mean disparity on expected need"), (axes[1][j], "seconds per cohort")):
+            ax.set_xticks(xs); ax.set_xticklabels(labels); ax.grid(alpha=0.25); ax.set_xlabel("MILP time limit per split")
+            if j == 0:
+                ax.set_ylabel(yl)
+        axes[0][j].set_title(_rule_label(template, d), fontsize=9)
+        axes[0][j].legend(fontsize=7)
+    fig.suptitle("MILP time limit (n = 250, k = 25, P(group 1) = 0.5, 10 cohorts)", fontsize=11)
+    fig.tight_layout(); fig.savefig(out / "expected_milp_time_limit.png", dpi=150); plt.close(fig)
+
+
+def noise_expected_figure(table, plt):
+    """Prediction error on top of the expected-need baseline: models with feature noise, scored on mu."""
+    out = SYN / "figures"
+    sub = table[(table["needs"] == "expected") & (table["models"] > 0) & (table["cap"] == 0) & (table["q"] == 0.5) & (table["lnoise"] == 0)]
+    rules = [(r, t) for r, t in SWEEP_RULES if (sub["rule"] == r).sum() > 1]
+    if not rules:
+        return
+    fig, axes = plt.subplots(1, len(rules), figsize=(4.2 * len(rules), 4.2), squeeze=False)
+    for j, (rule, template) in enumerate(rules):
+        d = sub[sub["rule"] == rule].sort_values("noise"); ax = axes[0][j]
+        xs = np.arange(len(d))
+        for a in ("OPT", "DP", "Approx", "MILP"):
+            col = f"{a}_pred"
+            if col in d and d[col].notna().any():
+                ax.plot(xs, d[col], marker="o", ms=4, lw=2, color=COLOR[a], label=f"{a} on predictions")
+        for col, name, ls in (("MILP_mu", "MILP", "-"), ("Approx_mu", "Approx", "--")):
+            ax.axhline(d[col].mean(), ls=ls, lw=1.2, color=COLOR[name], alpha=0.7, label=f"{name} on true mu")
+        ax.plot(xs, d["OPT"], ls=":", lw=1.5, color=COLOR["OPT"], label="OPT on true p")
+        ax.set_xticks(xs); ax.set_xticklabels([f"{n:g}\nRMSE {r:.2f}" for n, r in zip(d["noise"], d["rmse_expected"])], fontsize=8)
+        ax.set_xlabel("sd of feature noise"); ax.set_title(_rule_label(template, d), fontsize=9); ax.grid(alpha=0.25)
+    axes[0][0].set_ylabel("mean disparity on expected need"); axes[0][0].legend(fontsize=7)
+    fig.suptitle(f"Prediction error on the expected need (n = 250, k = 25, P(group 1) = 0.5, {int(sub['models'].iloc[0])} models x 10 cohorts)", fontsize=10)
+    fig.tight_layout(); fig.savefig(out / "expected_noise.png", dpi=150); plt.close(fig)
 
 
 def main():
@@ -535,6 +645,9 @@ def main():
     figures(table, plt)
     noise_figures(table, plt)
     sweep_figures(table, plt)
+    cap_figures(table, plt)
+    milp_tl_figure(table, plt)
+    noise_expected_figure(table, plt)
     print(f"figures -> {SYN / 'figures'}")
 
 

@@ -28,7 +28,9 @@ is the need (binary 0/1 for feature/linear/group_shift, mu = p in (0, 1) for
 logit), there is no training and no model, and every allocation is scored on
 mu: OPT, DP (only when mu is integer-valued and k <= --dp-max-k), Approx,
 MILP (--milp-time-limit, seconds per split; 0 = exact) and Binary0 for the
-binary rules. --k-frac sets k as a share of n.
+binary rules. --k-frac sets k as a share of n. --models M > 0 in this mode adds M
+model rows (predictions of mu, scored on mu), so prediction error can be studied
+against the no-model baseline. --cap m: at most m group-1 people have need.
 
 In the default --needs realised mode every allocation is scored on the
 realised true needs h. Multiplicity across
@@ -52,7 +54,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from src.synthetic import MODEL_METHODS, RULES, Setting, fit_models, generate, observe, predict_needs  # noqa: E402
+from src.synthetic import MODEL_METHODS, RULES, Setting, fit_models, generate, generate_pool, observe, predict_needs  # noqa: E402
 from src.allocations_binary import binary_zero_tolerance  # noqa: E402
 from src.allocations_approx import solve_approx  # noqa: E402
 from src.allocations_milp import solve_milp  # noqa: E402
@@ -293,6 +295,7 @@ def main():
     ap.add_argument("--feature-noise", type=float, default=0.0, help="sd of measurement error on the model's features")
     ap.add_argument("--label-noise", type=float, default=0.0, help="share of training labels flipped / resampled")
     ap.add_argument("--model-method", default="bootstrap", choices=MODEL_METHODS)
+    ap.add_argument("--cap", type=int, default=0, help="at most this many group-1 people have need (0 = no cap)")
     ap.add_argument("--needs", default="realised", choices=["realised", "expected"],
                     help="expected: the generated expected need is the need, no models, scored on mu")
     ap.add_argument("--n", type=int, default=250)
@@ -301,7 +304,7 @@ def main():
     kk.add_argument("--k-frac", type=float, default=None, help="resources as a share of n")
     ap.add_argument("--cohorts", type=int, default=100)
     ap.add_argument("--train", type=int, default=2000)
-    ap.add_argument("--models", type=int, default=100)
+    ap.add_argument("--models", type=int, default=None, help="models to fit (default 100; in --needs expected mode default 0 = none)")
     ap.add_argument("--eval-models", type=int, default=100)
     ap.add_argument("--C", type=float, default=100.0, help="logistic regression inverse penalty (weak by default)")
     ap.add_argument("--lp-solver", default="highs", choices=["highs", "gurobi"])
@@ -316,29 +319,30 @@ def main():
 
     setting = Setting(rule=args.rule, d=args.d, q=args.q, rate=args.rate, rates=tuple(args.rates), eta=args.eta, scale=args.scale,
                       bound=args.bound, shift=tuple(args.shift), include_group=args.include_group,
-                      feature_noise=args.feature_noise, label_noise=args.label_noise, model_method=args.model_method)
+                      feature_noise=args.feature_noise, label_noise=args.label_noise, model_method=args.model_method, cap=args.cap)
     k = (25 if args.k is None else args.k) if args.k_frac is None else max(2, int(round(args.k_frac * args.n)))
     expected = args.needs == "expected"
     milp = None if args.milp_time_limit is None else {"time_limit": args.milp_time_limit or None, "solver": args.milp_solver}
     start = time.time()
     rng = np.random.default_rng(args.seed)
-    if expected:   # no training, no models: the expected need is the need
-        pool = generate(setting, args.cohorts * args.n, rng)
+    n_models = (0 if expected else 100) if args.models is None else args.models
+    if n_models == 0:   # no training, no models: the expected need is the need
+        pool = generate_pool(setting, args.n, args.cohorts, rng)
         P = MU = np.empty((0, len(pool)))
         eval_models = 0
-        print(f"[start] {setting.tag()} needs=expected n={args.n} k={k} cohorts={args.cohorts} "
+        print(f"[start] {setting.tag()} needs={args.needs} n={args.n} k={k} cohorts={args.cohorts} "
               f"mean expected need {pool['expected_need'].mean():.3f}"
               + (f", MILP time limit {args.milp_time_limit:g}" if milp else ""), flush=True)
     else:
         train = observe(generate(setting, args.train, rng), setting, rng)
-        pool = observe(generate(setting, args.cohorts * args.n, rng), setting, rng)
-        models, levels = fit_models(train, setting, args.models, rng, C=args.C)
-        if len(models) < min(args.eval_models, args.models):
+        pool = observe(generate_pool(setting, args.n, args.cohorts, rng), setting, rng)
+        models, levels = fit_models(train, setting, n_models, rng, C=args.C)
+        if len(models) < min(args.eval_models, n_models):
             print(f"[warn] only {len(models)} models passed the {setting.model_method} filter", flush=True)
         P, MU = predict_needs(models, levels, pool, setting)
         eval_models = args.eval_models
         pool_rmse = float(np.sqrt(np.mean((MU - pool["expected_need"].to_numpy())**2)))
-        print(f"[start] {setting.tag()} n={args.n} k={k} cohorts={args.cohorts} models={len(models)} "
+        print(f"[start] {setting.tag()} needs={args.needs} n={args.n} k={k} cohorts={args.cohorts} models={len(models)} "
               f"train={args.train} pool RMSE(mu) {pool_rmse:.3f}, need rate {pool['true_need'].mean():.2f} in {time.time()-start:.0f}s", flush=True)
 
     binary = setting.rule in BINARY_RULES if expected else setting.rule != "count"
@@ -357,6 +361,8 @@ def main():
     kpart = f"k-{k}" if args.k_frac is None else f"k-frac-{args.k_frac:g}"
     if expected:
         tag = f"{setting.tag()}_needs-expected_n-{args.n}_{kpart}_cohorts-{args.cohorts}"
+        if n_models:
+            tag += f"_train-{args.train}_models-{args.eval_models}"
     else:
         tag = f"{setting.tag()}_train-{args.train}_n-{args.n}_{kpart}_cohorts-{args.cohorts}_models-{args.eval_models}"
     if milp is not None:
