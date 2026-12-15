@@ -1,0 +1,436 @@
+"""Interval rounding: Algorithm 2 of the monotone-rounding note (14 Dec 2026),
+Theorem 5, with the final exchange rule of page 15.
+
+Setting: two groups, binary need, so the need equals the qualification
+probability (mu = p). Choose k people with at least `minima[g]` from group g
+and total score at least F (the utility floor, F = top-k sum - k * epsilon).
+Disparity is |mean p of group 0's recipients - mean p of group 1's recipients|.
+
+The idea. The old approximation solves the LP at each split, takes its
+highest-utility optimum and rounds that one point. Here we never round a
+fractional point. Each group's attainable totals at each count are covered by
+intervals whose two endpoints are actual recipient lists; the best feasible
+pair of endpoints over all splits is the answer, and a final exchange step
+walks it toward the LP target. The guarantee (Theorem 5, with m = k) is
+
+    D(z) - D*(k, eps) <= (R + min(R, [r - p_min]+)) / (2m) <= R / k,
+
+R the larger within-group score range, r = F / k. It does not depend on the
+smaller group's count and it falls as k or epsilon grows.
+
+Building the intervals (one group at a time, scores sorted ascending).
+  * Subtract the group's smallest score: excesses in [0, R]. Grid
+    z_j = kR (j/M + j(j-1)/(2M^2)), M = 2mk, finer at the bottom.
+  * Counts c < 2m: a DP over (count, grid index). Taking a person adds their
+    excess to the cell's grid value and rounds down to the grid. Per cell keep
+    the list with the smallest true total and the list with the largest. The
+    cell's [lowest, highest] interval contains every list that reaches it, and
+    its width in mean is at most R / m. Predecessors are stored sparsely (only
+    the cells a person improves) so lists can be recovered.
+  * Counts c >= 2m: the path T_j = (c - j smallest) + (j largest), j = 0..c.
+    Its steps are at most R <= cR/(2m), so consecutive path points cut it into
+    O(m) intervals of mean width at most R/(2m) with no grid at all.
+Every endpoint is a real list, so any endpoint of group 0 at count a paired
+with any endpoint of group 1 at count k - a is a candidate allocation. For
+each endpoint x of group 0 the best partner is the feasible endpoint y of
+group 1 nearest to y/b = x/a (binary search), so a split costs
+O(E log E) rather than E^2.
+
+Final exchange rule (page 15), applied to the best candidate of each split.
+With means v >= w: if the lower group can reach v, swap it upward toward its
+top list, stopping at v or just before passing it (we also test the swap that
+passes, which is still feasible). Otherwise put the lower group on its top
+list (mean q) and move the higher group down toward A/t,
+A = max(t * bottom mean, t q, F - (k - t) q), stopping at A/t or just before
+passing it. Each retained endpoint meets the floor and weakly improves
+disparity.
+
+Certificate. The two-variable LP of a rectangle (one interval per group,
+clipped by the floor) is a lower bound on the disparity of every integral
+pair in it; the minimum over merged intervals and splits is a computable
+lower bound on D*, so `disparity - certificate` bounds the actual excess.
+
+    from src.allocations_rounding import solve_interval
+    selected, info = solve_interval(groups, p, p, k, floor)            # m = min(k, 32)
+    selected, info = solve_interval(groups, p, p, k, floor, resolution=10)
+"""
+
+from math import ceil, sqrt
+from time import perf_counter
+
+import numpy as np
+
+_TOL = 1e-9
+
+
+def _resolution(resolution, k):
+    if resolution is None or resolution == "auto":
+        return min(k, 32)                   # nondecreasing in k, so the bound of Theorem 5 stays monotone
+    if resolution == "k":
+        return k
+    if resolution == "sqrt":
+        return max(int(ceil(sqrt(k))), 1)
+    m = int(resolution)
+    if m < 1:
+        raise ValueError("resolution must be a positive integer, 'k', 'sqrt' or 'auto'")
+    return m
+
+
+class _Group:
+    """One group's scores sorted ascending, its DP cells for small counts and
+    its path intervals for large counts."""
+
+    def __init__(self, idx, p, k, m, R, z, c_max):
+        order = np.argsort(p, kind="stable")
+        self.idx = np.asarray(idx)[order]            # global indices, ascending p
+        self.p = np.asarray(p, float)[order]
+        self.N = len(self.p)
+        self.prefix = np.concatenate([[0.0], np.cumsum(self.p)])
+        self.k, self.m, self.R, self.z = k, m, R, z
+        self.c_max = int(c_max)
+        self.c_dp = min(self.c_max, 2 * m - 1)       # counts handled by the DP
+        self.J = 2 * m * self.c_dp                    # largest grid index a DP count can reach
+        self.lo = self.hi = None
+        self.n_states = 0
+        if self.c_dp >= 1:
+            self._dp()
+        self.path = {}                                # count -> array of path indices j cutting the path
+        for c in range(max(2 * m, 1), self.c_max + 1):
+            self.path[c] = self._path_cuts(c)
+
+    # ---- small counts: the DP over (count, grid index) --------------------------------------
+    def _dp(self):
+        C, J, z = self.c_dp, self.J, self.z
+        W = J + 1
+        lo = np.full((C + 1, W), np.inf)
+        hi = np.full((C + 1, W), -np.inf)
+        lo[0, 0] = hi[0, 0] = 0.0
+        excess = self.p - self.p[0]
+        jr = np.arange(W)
+        self.changed_lo, self.changed_hi = [], []
+        for s in range(self.N):
+            e, ps = excess[s], self.p[s]
+            new_j = np.searchsorted(z, z[:W] + e, side="right") - 1
+            new_j = np.minimum(new_j, J)
+            starts = np.flatnonzero(np.diff(new_j, prepend=-1))
+            uniq = new_j[starts]
+            inv = np.repeat(np.arange(len(uniq)), np.diff(np.append(starts, W)))
+            for arr, red, better, changed in ((lo, np.minimum, np.less, self.changed_lo),
+                                               (hi, np.maximum, np.greater, self.changed_hi)):
+                old = arr[:-1].copy()                                   # counts 0..C-1 before this person
+                seg = red.reduceat(old, starts, axis=1)                 # extreme per (count, new cell)
+                cand = seg + ps
+                cur = arr[1:, uniq]
+                imp = better(cand, cur) & np.isfinite(cand)
+                if not imp.any():
+                    continue
+                eq = old == seg[:, inv]
+                arg = np.minimum.reduceat(np.where(eq, jr[None, :], W), starts, axis=1)
+                arr[1:, uniq] = np.where(imp, cand, cur)
+                rows, cols = np.nonzero(imp)
+                sid = (rows + 1) * W + uniq[cols]
+                order = np.argsort(sid, kind="stable")
+                changed.append((s, sid[order].astype(np.int64), arg[rows, cols][order].astype(np.int32)))
+        self.lo, self.hi, self.W = lo, hi, W
+        self.n_states = int(np.isfinite(lo).sum())
+
+    def _backtrack(self, which, c, j):
+        """Positions (in ascending-p order) of the list stored at cell (c, j)."""
+        changed = self.changed_lo if which == "lo" else self.changed_hi
+        W = self.W
+        sid = c * W + j
+        taken = []
+        for s, ids, prev in reversed(changed):
+            if c == 0:
+                break
+            pos = np.searchsorted(ids, sid)
+            if pos < len(ids) and ids[pos] == sid:
+                taken.append(s)
+                c -= 1
+                sid = c * W + int(prev[pos])
+        if c != 0 or sid != 0:
+            raise RuntimeError("interval rounding: predecessor chain did not reach the empty list")
+        return np.array(sorted(taken), dtype=np.int64)
+
+    # ---- large counts: the bottom-to-top path ---------------------------------------------
+    def _path_totals(self, c):
+        j = np.arange(c + 1)
+        return self.prefix[c - j] + (self.prefix[self.N] - self.prefix[self.N - j])
+
+    def _path_cuts(self, c):
+        T = self._path_totals(c)
+        width = c * self.R / (2 * self.m)
+        cuts = [0]
+        a = 0
+        while a < c:
+            b = int(np.searchsorted(T, T[a] + width + 1e-12, side="right") - 1)
+            b = max(b, a + 1)
+            cuts.append(b)
+            a = b
+        return np.array(cuts)
+
+    def _path_positions(self, c, j):
+        return np.concatenate([np.arange(c - j), np.arange(self.N - j, self.N)])
+
+    # ---- what the split loop needs --------------------------------------------------------
+    def endpoints(self, c):
+        """(totals, handles) of every interval endpoint at count c; each handle names a real list."""
+        if c <= self.c_dp:
+            reach = np.flatnonzero(np.isfinite(self.lo[c]))
+            tot = np.concatenate([self.lo[c, reach], self.hi[c, reach]])
+            handles = [("lo", c, int(j)) for j in reach] + [("hi", c, int(j)) for j in reach]
+            return tot, handles
+        T = self._path_totals(c)
+        cuts = self.path[c]
+        return T[cuts], [("path", c, int(j)) for j in cuts]
+
+    def intervals(self, c):
+        """Merged [low, high] intervals of attainable totals at count c (for the certificate)."""
+        if c <= self.c_dp:
+            reach = np.flatnonzero(np.isfinite(self.lo[c]))
+            lo, hi = self.lo[c, reach], self.hi[c, reach]
+        else:
+            T = self._path_totals(c)
+            cuts = self.path[c]
+            lo, hi = T[cuts[:-1]], T[cuts[1:]]
+        order = np.argsort(lo, kind="stable")
+        lo, hi = lo[order], hi[order]
+        merged_lo, merged_hi = [lo[0]], [hi[0]]
+        for l, h in zip(lo[1:], hi[1:]):
+            if l <= merged_hi[-1] + 1e-12:
+                merged_hi[-1] = max(merged_hi[-1], h)
+            else:
+                merged_lo.append(l); merged_hi.append(h)
+        return np.array(merged_lo), np.array(merged_hi)
+
+    def positions(self, handle):
+        kind, c, j = handle
+        if kind == "path":
+            return self._path_positions(c, j)
+        return self._backtrack(kind, c, j)
+
+    def mask(self, handle):
+        msk = np.zeros(self.N, bool)
+        msk[self.positions(handle)] = True
+        return msk
+
+    def top_total(self, c):
+        return float(self.prefix[self.N] - self.prefix[self.N - c])
+
+    def bottom_total(self, c):
+        return float(self.prefix[c])
+
+
+def _rect_lp(l0, h0, a, l1, h1, b, F):
+    """Minimum |x/a - y/b| over the rectangles [l0,h0] x [l1,h1] clipped by x + y >= F (vectorised)."""
+    pts = []
+    for x, y in ((l0, l1), (l0, h1), (h0, l1), (h0, h1)):
+        ok = x + y >= F - _TOL
+        pts.append((np.where(ok, x, np.nan), np.where(ok, y, np.nan)))
+    for x in (l0, h0):                     # the floor line meets a vertical edge
+        y = F - x
+        ok = (y >= l1 - _TOL) & (y <= h1 + _TOL)
+        pts.append((np.where(ok, x, np.nan), np.where(ok, y, np.nan)))
+    for y in (l1, h1):                     # ... or a horizontal edge
+        x = F - y
+        ok = (x >= l0 - _TOL) & (x <= h0 + _TOL)
+        pts.append((np.where(ok, x, np.nan), np.where(ok, y, np.nan)))
+    g = np.stack([x / a - y / b for x, y in pts])
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        gmin, gmax = np.nanmin(g, axis=0), np.nanmax(g, axis=0)
+    val = np.where((gmin <= 0) & (gmax >= 0), 0.0, np.minimum(np.abs(gmin), np.abs(gmax)))
+    return np.where(np.isnan(gmin), np.inf, val)
+
+
+def _single_swaps(p, msk, direction):
+    """All (selected i, unselected j) swaps that move the total in `direction` (+1 up, -1 down):
+    returns arrays (i, j, delta) with delta the change in total."""
+    sel, uns = np.flatnonzero(msk), np.flatnonzero(~msk)
+    if len(sel) == 0 or len(uns) == 0:
+        return np.empty(0, int), np.empty(0, int), np.empty(0)
+    delta = p[uns][None, :] - p[sel][:, None]
+    keep = delta > 1e-12 if direction > 0 else delta < -1e-12
+    ii, jj = np.nonzero(keep)
+    return sel[ii], uns[jj], delta[ii, jj]
+
+
+def _walk(p, msk, target_total, direction):
+    """Move the list by swaps toward target_total without passing it (direction +1: raise the
+    total, lowest selected for highest unselected first; -1: lower it). Returns (mask stopping
+    just before the target, mask of the single swap that passes it, or None)."""
+    msk = msk.copy()
+    tot = float(p[msk].sum())
+    passing = None
+    while True:                                                    # big steps first
+        sel, uns = np.flatnonzero(msk), np.flatnonzero(~msk)
+        if len(sel) == 0 or len(uns) == 0:
+            break
+        i, j = (sel[0], uns[-1]) if direction > 0 else (sel[-1], uns[0])
+        d = p[j] - p[i]
+        if (direction > 0 and d <= 1e-12) or (direction < 0 and d >= -1e-12):
+            break
+        if (direction > 0 and tot + d <= target_total + _TOL) or (direction < 0 and tot + d >= target_total - _TOL):
+            msk[i], msk[j] = False, True
+            tot += d
+        else:
+            break
+    ii, jj, dd = _single_swaps(p, msk, direction)                 # then the finest single step
+    if len(dd):
+        new = tot + dd
+        stay = new <= target_total + _TOL if direction > 0 else new >= target_total - _TOL
+        if stay.any():
+            best = np.argmax(np.where(stay, new * direction, -np.inf))
+            msk[ii[best]], msk[jj[best]] = False, True
+            tot = float(new[best])
+            ii, jj, dd = _single_swaps(p, msk, direction)
+            new = tot + dd
+            stay = new <= target_total + _TOL if direction > 0 else new >= target_total - _TOL
+        over = ~stay
+        if len(dd) and over.any():
+            best = np.argmin(np.where(over, new * direction, np.inf))
+            passing = msk.copy()
+            passing[ii[best]], passing[jj[best]] = False, True
+    return msk, passing
+
+
+def _exchange(groups, masks, counts, k, F):
+    """Final exchange rule on an allocation given as one boolean mask per group.
+    Returns (masks, disparity, utility, improved)."""
+    tot = [float(g.p[m].sum()) for g, m in zip(groups, masks)]
+    means = [tot[g] / counts[g] for g in (0, 1)]
+    best = (abs(means[0] - means[1]), -(tot[0] + tot[1]), masks)
+    hi_g, lo_g = (0, 1) if means[0] >= means[1] else (1, 0)
+    v = means[hi_g]
+    G, B = groups[hi_g], groups[lo_g]
+    t, cB = counts[hi_g], counts[lo_g]
+    candidates = []
+    if B.top_total(cB) / cB >= v - _TOL:                           # the lower group can reach v
+        stop, passing = _walk(B.p, masks[lo_g], v * cB, +1)
+        for mB in (stop, passing):
+            if mB is not None:
+                mG = masks[hi_g]
+                candidates.append((mG, mB))
+    else:                                                          # lower group to its top list, higher one down to A/t
+        mB = np.zeros(B.N, bool); mB[B.N - cB:] = True
+        q = B.top_total(cB) / cB
+        A = max(G.bottom_total(t), t * q, F - cB * q)
+        stop, passing = _walk(G.p, masks[hi_g], A, -1)
+        for mG in (stop, passing):
+            if mG is not None:
+                candidates.append((mG, mB))
+    improved = False
+    for mG, mB in candidates:
+        new = [None, None]
+        new[hi_g], new[lo_g] = mG, mB
+        tg, tb = float(G.p[mG].sum()), float(B.p[mB].sum())
+        if tg + tb < F - _TOL or mG.sum() != t or mB.sum() != cB:
+            continue
+        d, u = abs(tg / t - tb / cB), tg + tb
+        if d < best[0] - 1e-12 or (abs(d - best[0]) <= 1e-12 and u > -best[1] + 1e-12):
+            best = (d, -u, new)
+            improved = True
+    return best[2], best[0], -best[1], improved
+
+
+def solve_interval(groups, probabilities, needs, k, utility_requirement, *, minima=(1, 1),
+                   resolution=None, exchange=True, certificate=True):
+    """Algorithm 2 (interval rounding) with the final exchange rule.
+    groups: two index lists; needs must equal probabilities (binary need, mu = p).
+    Returns (sorted selected indices or None if infeasible, info) with the disparity,
+    utility, split (count for group 0), resolution m, the bound of Theorem 5, the LP
+    certificate (a lower bound on the integral optimum) and timings."""
+    p = np.asarray(probabilities, dtype=np.float64)
+    mu = np.asarray(needs, dtype=np.float64)
+    if not np.allclose(p, mu, atol=1e-9):
+        raise ValueError("interval rounding assumes the need equals the qualification probability (mu = p)")
+    g0, g1 = (np.asarray(g, dtype=np.int64) for g in groups)
+    n0, n1 = len(g0), len(g1)
+    l0, l1 = minima
+    F = float(utility_requirement)
+    started = perf_counter()
+    m = _resolution(resolution, k)
+    R = float(max(np.ptp(p[g0]) if n0 else 0.0, np.ptp(p[g1]) if n1 else 0.0))
+    r = F / k
+    bound = (R + min(R, max(r - float(p.min()), 0.0))) / (2 * m)
+    a_min, a_max = max(l0, k - n1), min(n0, k - l1)
+    info = {"m": m, "R": R, "bound": bound, "splits": 0, "candidates": 0, "states": 0,
+            "certificate": np.inf, "exchange_improved": False}
+    if a_min > a_max:
+        return None, {**info, "disparity": np.inf, "utility": 0.0, "split": None, "seconds": perf_counter() - started}
+
+    if R <= 0.0:                                                   # every list has the same disparity: best utility
+        best = None
+        for a in range(a_min, a_max + 1):
+            u = np.sort(p[g0])[::-1][:a].sum() + np.sort(p[g1])[::-1][:k - a].sum()
+            if u >= F - _TOL and (best is None or u > best[0]):
+                best = (u, a)
+        if best is None:
+            return None, {**info, "disparity": np.inf, "utility": 0.0, "split": None, "seconds": perf_counter() - started}
+        u, a = best
+        sel = np.concatenate([g0[np.argsort(-p[g0], kind="stable")[:a]], g1[np.argsort(-p[g1], kind="stable")[:k - a]]])
+        sel = sorted(int(i) for i in sel)
+        d = abs(p[g0].mean() - p[g1].mean()) if n0 and n1 else 0.0
+        return sel, {**info, "disparity": d, "utility": float(u), "split": a, "certificate": d,
+                     "seconds": perf_counter() - started}
+
+    M = 2 * m * k
+    j = np.arange(M + 1, dtype=np.float64)
+    z = k * R * (j / M + j * (j - 1) / (2 * M * M))
+    G = [_Group(g0, p[g0], k, m, R, z, a_max), _Group(g1, p[g1], k, m, R, z, k - a_min)]
+    t_build = perf_counter() - started
+    info["states"] = G[0].n_states + G[1].n_states
+
+    best = None                                                    # (disparity, -utility, a, masks)
+    n_cand = 0
+    for a in range(a_min, a_max + 1):
+        b = k - a
+        x, hx = G[0].endpoints(a)
+        y, hy = G[1].endpoints(b)
+        if x.max() + y.max() < F - _TOL:
+            continue
+        info["splits"] += 1
+        order = np.argsort(y, kind="stable")
+        ys = y[order]
+        start = np.searchsorted(ys, F - x - _TOL)                  # first feasible partner for each x
+        pos = np.searchsorted(ys, b * x / a)                       # nearest to equal means
+        cand_pos = np.stack([np.maximum(pos - 1, start), np.maximum(pos, start)])
+        valid = cand_pos < len(ys)
+        cand_pos = np.minimum(cand_pos, len(ys) - 1)
+        gap = np.abs(x[None, :] / a - ys[cand_pos] / b)
+        util = x[None, :] + ys[cand_pos]
+        gap = np.where(valid, gap, np.inf)
+        n_cand += int(valid.sum())
+        if not np.isfinite(gap).any():
+            continue
+        flat = np.lexsort((-util.ravel(), np.round(gap.ravel(), 12)))[0]
+        row, col = divmod(int(flat), len(x))
+        if not valid[row, col]:
+            continue
+        d, u = float(gap[row, col]), float(util[row, col])
+        masks = [G[0].mask(hx[col]), G[1].mask(hy[order[cand_pos[row, col]]])]
+        if exchange:
+            masks, d, u, imp = _exchange(G, masks, (a, b), k, F)
+            info["exchange_improved"] = info["exchange_improved"] or imp
+        if best is None or d < best[0] - 1e-12 or (abs(d - best[0]) <= 1e-12 and u > -best[1] + 1e-12):
+            best = (d, -u, a, masks)
+    info["candidates"] = n_cand
+    t_search = perf_counter() - started - t_build
+
+    if certificate:
+        L = np.inf
+        for a in range(a_min, a_max + 1):
+            b = k - a
+            l0i, h0i = G[0].intervals(a)
+            l1i, h1i = G[1].intervals(b)
+            vals = _rect_lp(l0i[:, None], h0i[:, None], a, l1i[None, :], h1i[None, :], b, F)
+            L = min(L, float(vals.min()))
+        info["certificate"] = L
+    info.update({"seconds": perf_counter() - started, "seconds_build": t_build, "seconds_search": t_search})
+    if best is None:
+        return None, {**info, "disparity": np.inf, "utility": 0.0, "split": None}
+    d, neg_u, a, masks = best
+    sel = sorted(int(i) for i in np.concatenate([G[0].idx[masks[0]], G[1].idx[masks[1]]]))
+    info.update({"disparity": d, "utility": -neg_u, "split": a})
+    return sel, info

@@ -58,6 +58,7 @@ from src.synthetic import MODEL_METHODS, RULES, Setting, fit_models, generate, g
 from src.allocations_binary import binary_zero_tolerance  # noqa: E402
 from src.allocations_approx import solve_approx  # noqa: E402
 from src.allocations_milp import solve_milp  # noqa: E402
+from src.allocations_rounding import solve_interval  # noqa: E402
 from src.kk.allocations import DPResult, dp as kk_dp, top_k as kk_top_k  # noqa: E402
 from src.kk.approximation import approximate as kk_approximate  # noqa: E402
 from src.kk.metrics import cohort_metrics, disparity  # noqa: E402
@@ -65,14 +66,14 @@ from src.kk.metrics import cohort_metrics, disparity  # noqa: E402
 EPS = 0.1
 
 
-def approximate(ids, group, needs, p, k, lp_solver):
+def approximate(ids, group, needs, p, k, lp_solver, eps=EPS):
     """Kshitij's approximation; ours if his LP raises. Returns (result, used_fallback)."""
     try:
-        return kk_approximate(ids, group, needs, p, k=k, epsilon=EPS, lp_solver=lp_solver), False
+        return kk_approximate(ids, group, needs, p, k=k, epsilon=eps, lp_solver=lp_solver), False
     except RuntimeError:
         groups = [np.flatnonzero(group == g).tolist() for g in (0, 1)]
         top = np.argsort(-p, kind="stable")[:k]
-        floor = float(p[top].sum() - k * EPS)
+        floor = float(p[top].sum() - k * eps)
         sel, info = solve_approx(groups, p, needs, k, floor)
         if sel is None:
             return DPResult("infeasible", None, "fallback", floor), True
@@ -96,13 +97,15 @@ BINARY_RULES = ("feature", "linear", "group_shift")   # rules whose expected nee
 
 
 def solve_cohort(cohort_id, cohort, P, MU, k, eval_models, lp_solver, qualified=None, binary=False, scaled=False,
-                 *, score_on="realised", milp=None, dp_max_k=None):
+                 *, score_on="realised", milp=None, dp_max_k=None, eps=EPS, interval=None):
     """cohort: DataFrame; P, MU: (M, n) predictions for its rows; qualified: bool mask
     for the multiplicity metrics (default: realised need >= 1).
     score_on: "realised" scores absolute_disparity on h (the default), "expected" on
     the expected need mu (the no-model experiment, where mu is the need).
     milp: None, or {"time_limit": seconds or None, "solver": "gurobi"|"highs"} to add
-    the MILP. dp_max_k: skip the DP (no row) when k exceeds it."""
+    the MILP. dp_max_k: skip the DP (no row) when k exceeds it. eps: utility tolerance
+    (floor = top-k sum - k * eps). interval: None, or the resolution ("auto", "k", "sqrt"
+    or an integer) of the interval rounding, run whenever the given need equals p."""
     ids = cohort["person_id"].to_numpy()
     group = cohort["group"].to_numpy()
     h = cohort["true_need"].to_numpy(int)
@@ -122,7 +125,7 @@ def solve_cohort(cohort_id, cohort, P, MU, k, eval_models, lp_solver, qualified=
     def run_milp(model, p, mu_given, extra):
         groups_idx = [np.flatnonzero(group == g).tolist() for g in (0, 1)]
         top = np.argsort(-p, kind="stable")[:k]
-        floor = float(p[top].sum() - k * EPS)
+        floor = float(p[top].sum() - k * eps)
         sel, info = solve_milp(groups_idx, p, mu_given, k, floor, time_limit=milp["time_limit"], solver=milp["solver"])
         if sel is None:
             res = DPResult("infeasible", None, "no feasible split", floor)
@@ -137,21 +140,31 @@ def solve_cohort(cohort_id, cohort, P, MU, k, eval_models, lp_solver, qualified=
     def run(model, p, mu_given, needs_int, extra, truth=False):
         """needs_int None: no DP row (non-integer need, or k above dp_max_k)."""
         t0 = time.perf_counter()
-        opt = kk_top_k(ids, group, mu_given if needs_int is None else needs_int, p, k=k, epsilon=EPS)
+        opt = kk_top_k(ids, group, mu_given if needs_int is None else needs_int, p, k=k, epsilon=eps)
         record("OPT", model, opt, mu_given, p, time.perf_counter() - t0, extra)
         dp_row = None
         if needs_int is not None:
             t0 = time.perf_counter()
-            res = kk_dp(ids, group, needs_int, p, k=k, epsilon=EPS)
+            res = kk_dp(ids, group, needs_int, p, k=k, epsilon=eps)
             dp_row = record("DP", model, res, mu_given, p, time.perf_counter() - t0, extra)
         t0 = time.perf_counter()
-        res, fb = approximate(ids, group, mu_given, p, k, lp_solver)
+        res, fb = approximate(ids, group, mu_given, p, k, lp_solver, eps)
         ap_row = record("Approx", model, res, mu_given, p, time.perf_counter() - t0, {**extra, "fallback_impl": fb})
+        if interval is not None and np.allclose(mu_given, p, atol=1e-9):   # interval rounding needs mu = p
+            groups_idx = [np.flatnonzero(group == g).tolist() for g in (0, 1)]
+            top = np.argsort(-p, kind="stable")[:k]
+            floor = float(p[top].sum() - k * eps)
+            sel, info = solve_interval(groups_idx, p, p, k, floor, resolution=interval)
+            res = DPResult("infeasible", None, "no feasible split", floor) if sel is None else \
+                DPResult("feasible", tuple(sel), "", floor, info["utility"], info["disparity"])
+            record("Interval", model, res, mu_given, p, info["seconds"],
+                   {**extra, "interval_m": info["m"], "interval_bound": info["bound"], "interval_certificate": info["certificate"],
+                    "interval_states": info["states"], "interval_exchange": info["exchange_improved"]})
         if milp is not None:
             run_milp(model, p, mu_given, extra)
         if scaled:   # the DP on a finer integer grid of the same expected need
             t0 = time.perf_counter()
-            res = kk_dp(ids, group, np.rint(SCALE * mu_given).astype(int), p, k=k, epsilon=EPS)
+            res = kk_dp(ids, group, np.rint(SCALE * mu_given).astype(int), p, k=k, epsilon=eps)
             record("DP-x10", model, res, mu_given, p, time.perf_counter() - t0, extra)
         if binary:   # LLDAV2 Proposition 2: epsilon = 0, mu = p
             t0 = time.perf_counter()
@@ -162,10 +175,10 @@ def solve_cohort(cohort_id, cohort, P, MU, k, eval_models, lp_solver, qualified=
             record("Binary0-r2", model, res, mu_given, p, time.perf_counter() - t0, extra)
         if truth:   # like for like: both on the realised need, both on the rounded expectation
             t0 = time.perf_counter()
-            res, fb = approximate(ids, group, needs_int.astype(float), p, k, lp_solver)
+            res, fb = approximate(ids, group, needs_int.astype(float), p, k, lp_solver, eps)
             record("Approx-h", model, res, mu_given, p, time.perf_counter() - t0, {**extra, "fallback_impl": fb})
             t0 = time.perf_counter()
-            res = kk_dp(ids, group, np.rint(mu_given).astype(int), p, k=k, epsilon=EPS)
+            res = kk_dp(ids, group, np.rint(mu_given).astype(int), p, k=k, epsilon=eps)
             record("DP-mu", model, res, mu_given, p, time.perf_counter() - t0, extra)
         return dp_row, ap_row
 
@@ -193,13 +206,13 @@ def solve_cohort(cohort_id, cohort, P, MU, k, eval_models, lp_solver, qualified=
     return rows, multiplicity
 
 
-ORDER = ("OPT", "DP", "MILP", "Approx", "Approx-h", "DP-mu", "DP-x10", "Binary0", "Binary0-r2")
+ORDER = ("OPT", "DP", "MILP", "Approx", "Interval", "Approx-h", "DP-mu", "DP-x10", "Binary0", "Binary0-r2")
 TRUTH_LABELS = {"OPT": "OPT (true p)", "DP": "DP on realised need h", "MILP": "MILP on expected need mu",
-                "Approx": "Approx on expected need mu", "Approx-h": "Approx on realised need h",
+                "Approx": "Approx on expected need mu", "Interval": "Interval rounding on mu = p", "Approx-h": "Approx on realised need h",
                 "DP-mu": "DP on rint(expected need)", "DP-x10": "DP on rint(10 x true need)",
                 "Binary0": "Binary0 (eps=0) on true p", "Binary0-r2": "Binary0 on true p rounded to 0.01"}
 PRED_LABELS = {"OPT": "OPT (predicted p)", "DP": "DP on rint(predicted need)", "MILP": "MILP on predicted need",
-               "Approx": "Approx on predicted need", "DP-x10": "DP on rint(10 x predicted need)",
+               "Approx": "Approx on predicted need", "Interval": "Interval rounding on predicted p", "DP-x10": "DP on rint(10 x predicted need)",
                "Binary0": "Binary0 (eps=0) on predicted p", "Binary0-r2": "Binary0 on p rounded to 0.01"}
 
 
@@ -231,6 +244,12 @@ def summarise(df, mult):
         lines.append(f"MILP: {m['splits_total'].mean():.1f} solves per cohort, time limit "
                      f"{'none' if pd.isna(tl) else f'{tl:g} s per split'}, a solve hit the limit in "
                      f"{(m['splits_timed_out'] > 0).mean():.0%} of cohorts, infeasible in {(m['status'] == 'infeasible').mean():.0%}")
+    if "Interval" in T:
+        iv = df[(df["model"] == 0) & (df["algorithm"] == "Interval")]
+        lines.append(f"Interval: m = {iv['interval_m'].iloc[0]:g}, {iv['interval_states'].mean():.0f} DP cells per cohort, "
+                     f"bound (Thm 5) {iv['interval_bound'].mean():.4f}, LP certificate {iv['interval_certificate'].mean():.4f} "
+                     f"(disparity - certificate {(iv['absolute_disparity'] - iv['interval_certificate']).mean():.5f}), "
+                     f"exchange rule improved a split in {iv['interval_exchange'].astype(bool).mean():.0%} of cohorts")
     if has_pred:
         pred = df[df["model"] > 0].pivot_table(index=["cohort", "model"], columns="algorithm",
                                                values=["absolute_disparity", "disparity_given", "utility", "seconds"])
@@ -251,6 +270,9 @@ def summarise(df, mult):
         cmp(T, "MILP", "DP", "expected need: MILP minus DP (0 when no solve hit the time limit)")
         cmp(T, "Approx", "MILP", "expected need: Approx minus MILP")
         cmp(T, "Approx", "DP", "expected need: Approx minus DP")
+        cmp(T, "Interval", "OPT", "expected need: Interval minus OPT")
+        cmp(T, "Interval", "MILP", "expected need: Interval minus MILP")
+        cmp(T, "Interval", "Approx", "expected need: Interval minus Approx")
         cmp(T, "Binary0", "OPT", "expected need: Binary0 (eps=0) minus OPT")
     else:
         cmp(T, "Approx-h", "DP", "truth, same input h: Approx minus DP")
@@ -312,6 +334,9 @@ def main():
                     help="also run the MILP, with this many seconds per split (0 = no limit); omit to skip the MILP")
     ap.add_argument("--milp-solver", default="gurobi", choices=["gurobi", "highs"])
     ap.add_argument("--dp-max-k", type=int, default=250, help="skip the DP when k exceeds this")
+    ap.add_argument("--eps", type=float, default=EPS, help="utility tolerance: floor = top-k sum - k * eps")
+    ap.add_argument("--interval", default="auto",
+                    help="interval rounding resolution m: auto (min(k, 32)), k, sqrt, an integer, or off")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--n-jobs", type=int, default=-1)
     ap.add_argument("--out-dir", default="data/results/synthetic")
@@ -323,6 +348,7 @@ def main():
     k = (25 if args.k is None else args.k) if args.k_frac is None else max(2, int(round(args.k_frac * args.n)))
     expected = args.needs == "expected"
     milp = None if args.milp_time_limit is None else {"time_limit": args.milp_time_limit or None, "solver": args.milp_solver}
+    interval = None if args.interval == "off" else args.interval
     start = time.time()
     rng = np.random.default_rng(args.seed)
     n_models = (0 if expected else 100) if args.models is None else args.models
@@ -351,7 +377,7 @@ def main():
         rows = slice(c * args.n, (c + 1) * args.n)
         jobs.append(delayed(solve_cohort)(c, pool.iloc[rows].reset_index(drop=True), P[:, rows], MU[:, rows],
                                           k, eval_models, args.lp_solver, binary=binary, scaled=setting.rule == "count",
-                                          score_on=args.needs, milp=milp, dp_max_k=args.dp_max_k))
+                                          score_on=args.needs, milp=milp, dp_max_k=args.dp_max_k, eps=args.eps, interval=interval))
     with parallel_config(backend="loky", inner_max_num_threads=1):
         results = Parallel(n_jobs=args.n_jobs)(jobs)
     df = pd.DataFrame([r for rows, _ in results for r in rows])
@@ -367,6 +393,8 @@ def main():
         tag = f"{setting.tag()}_train-{args.train}_n-{args.n}_{kpart}_cohorts-{args.cohorts}_models-{args.eval_models}"
     if milp is not None:
         tag += f"_milp-tl-{args.milp_time_limit:g}"
+    if args.eps != EPS:
+        tag += f"_eps-{args.eps:g}"
     df.to_csv(out_dir / f"synthetic_{tag}.csv", index=False)
     mult.to_csv(out_dir / f"multiplicity_{tag}.csv", index=False)
     text = summarise(df, mult)

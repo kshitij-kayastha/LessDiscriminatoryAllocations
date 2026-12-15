@@ -25,7 +25,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parent.parent
 SYN = ROOT / "data" / "results" / "synthetic"
 STU = ROOT / "data" / "results" / "student"
-COLOR = {"OPT": "#7f7f7f", "DP": "#1f5fbf", "Approx": "#e0812a", "MILP": "#2a9d5c", "oracle": "#222222"}
+COLOR = {"OPT": "#7f7f7f", "DP": "#1f5fbf", "Approx": "#e0812a", "MILP": "#2a9d5c", "Interval": "#7b4fb0", "oracle": "#222222"}
 
 
 def parse_tag(tag):
@@ -43,7 +43,7 @@ def parse_tag(tag):
                      ("n", r"_n-(\d+)"), ("k", r"_k-(\d+)"), ("cohorts", r"cohorts-(\d+)"), ("models", r"models-(\d+)"),
                      ("C", r"_C-([\d.]+)"), ("thr", r"thr-(\d+)"), ("noise", r"(?<![a-z])noise-([\d.]+)"),
                      ("lnoise", r"lnoise-([\d.]+)"), ("k_frac", r"_k-frac-([\d.]+)"), ("milp_tl", r"milp-tl-([\d.]+)"),
-                     ("cap", r"_cap-(\d+)")):
+                     ("cap", r"_cap-(\d+)"), ("eps", r"_eps-([\d.]+)")):
         m = re.search(pat, rest)
         if m:
             out[key] = float(m.group(1))
@@ -51,6 +51,7 @@ def parse_tag(tag):
     out.setdefault("lnoise", 0.0)
     out.setdefault("models", 0.0)
     out.setdefault("cap", 0.0)
+    out.setdefault("eps", 0.1)
     out["needs"] = "expected" if "_needs-expected" in rest else "realised"
     m = re.search(r"method-([a-z]+)", rest)
     out["method"] = m.group(1) if m else "bootstrap"
@@ -76,7 +77,7 @@ def summarise_run(path, prefix):
     truth = df[df["model"] == 0].groupby("algorithm")
     t_disp, t_util, t_sec = (truth[c].mean() for c in ("absolute_disparity", "utility", "seconds"))
     names = {"OPT": "OPT", "DP": "DP_mu" if expected else "DP_h", "Approx-h": "Approx_h", "DP-mu": "DP_mu",
-             "Approx": "Approx_mu", "MILP": "MILP_mu", "Binary0": "Binary0_true", "Binary0-r2": "Binary0r2_true", "DP-x10": "DPx10_true"}
+             "Approx": "Approx_mu", "MILP": "MILP_mu", "Interval": "Interval_mu", "Binary0": "Binary0_true", "Binary0-r2": "Binary0r2_true", "DP-x10": "DPx10_true"}
     for a, name in names.items():
         if a in t_disp:
             row[name] = t_disp[a]
@@ -91,6 +92,12 @@ def summarise_run(path, prefix):
         row["MILP_splits"] = m["splits_total"].mean()
         row["MILP_timeout_share"] = float((m["splits_timed_out"] > 0).mean())
         row["MILP_infeasible_share"] = float((m["status"] == "infeasible").mean())
+    if "Interval" in t_disp:
+        iv = df[(df["model"] == 0) & (df["algorithm"] == "Interval")]
+        row["Interval_m"] = iv["interval_m"].iloc[0]
+        row["Interval_bound"] = iv["interval_bound"].mean()
+        row["Interval_certificate"] = iv["interval_certificate"].mean()
+        row["Interval_exchange_share"] = float(iv["interval_exchange"].astype(bool).mean())
     opt = df[df["algorithm"] == "OPT"]
     excl = (opt["k_0"] == 0) | (opt["k_1"] == 0)       # disparity undefined -> dropped from the OPT means above
     row["OPT_excludes_group_true"] = float(excl[opt["model"] == 0].mean())
@@ -100,7 +107,7 @@ def summarise_run(path, prefix):
     pred = df[df["model"] > 0].groupby("algorithm")
     p_disp, p_sd, p_util, p_sec, p_given = (pred["absolute_disparity"].mean(), pred["absolute_disparity"].std(),
                                             pred["utility"].mean(), pred["seconds"].mean(), pred["disparity_given"].mean())
-    for a in ("OPT", "DP", "Approx", "MILP"):
+    for a in ("OPT", "DP", "Approx", "MILP", "Interval"):
         if a in p_disp:
             row[f"{a}_pred"] = p_disp[a]
             row[f"{a}_pred_sd"] = p_sd[a]
@@ -459,7 +466,7 @@ def noise_figures(table, plt):
     fig.tight_layout(); fig.savefig(out / "stepI_model_methods.png", dpi=150); plt.close(fig)
 
 
-SWEEP_ALGS = (("OPT", "OPT"), ("DP_mu", "DP"), ("Approx_mu", "Approx"), ("MILP_mu", "MILP"))
+SWEEP_ALGS = (("OPT", "OPT"), ("DP_mu", "DP"), ("Approx_mu", "Approx"), ("MILP_mu", "MILP"), ("Interval_mu", "Interval"))
 SWEEP_RULES = (("group_shift", "binary need 0/1 (group_shift {rate_0:g} / {rate_1:g})"), ("logit", "continuous need mu = p (logit, rate {rate:g})"),
                ("count", "need in [0, {bound:g}] (count, shift {shift_0:g} / {shift_1:g})"))
 
@@ -510,7 +517,8 @@ def _sweep_grid(sub, x, xlabel, fname, title, plt):
 
 def sweep_figures(table, plt):
     """Expected-need runs (no models): disparity of OPT / DP / Approx / MILP against n at fixed k, and against k/n at fixed n."""
-    exp = table[(table["needs"] == "expected") & (table["cap"] == 0) & (table["models"] == 0)]
+    exp = table[(table["needs"] == "expected") & (table["cap"] == 0) & (table["models"] == 0) & (table["eps"] == 0.1)
+                & ~table["milp_tl"].isin([0.0, 2.5, 5.0])]        # the time-limit study has its own figure
     if not len(exp):
         return
     has_frac = "k_frac" in exp and exp["k_frac"].notna()
@@ -533,14 +541,15 @@ def cap_figures(table, plt):
     """Natural vs unnatural instances: at most `cap` group-1 people have need (constant, or ~sqrt n) against the
     default rule. Left: disparity; right: slots given to group 1 by the MILP (the constant-handful signature)."""
     out = SYN / "figures"
-    exp = table[(table["needs"] == "expected") & (table["models"] == 0) & (table["q"] == 0.5)]
+    exp = table[(table["needs"] == "expected") & (table["models"] == 0) & (table["q"] == 0.5) & (table["eps"] == 0.1)
+                & ~table["milp_tl"].isin([0.0, 2.5, 5.0])]
     if not (exp["cap"] > 0).any():
         return
     rules = [(r, t) for r, t in SWEEP_RULES if ((exp["rule"] == r) & (exp["cap"] > 0)).any()]
     variants = [("cap 0 (default: needy count grows with n)", lambda d: d["cap"] == 0, ":"),
                 ("cap ~ sqrt n (5, 8, 11, 16)", lambda d: d["cap"] == d["n"].map(SQRT_CAP), "--"),
                 ("cap 5 (constant)", lambda d: d["cap"] == 5, "-")]
-    algs = [("MILP_mu", "MILP"), ("Approx_mu", "Approx")]
+    algs = [(c, a) for c, a in (("MILP_mu", "MILP"), ("Interval_mu", "Interval"), ("Approx_mu", "Approx")) if c in table and table[c].notna().any()]
     for x, fixed_col, fixed_val, fname, xlabel in (("n", "k", 25.0, "expected_cap_n_sweep.png", "cohort size n (k = 25)"),
                                                    ("k", "n", 250.0, "expected_cap_k_sweep.png", "resources k (n = 250)")):
         sub = exp[exp[fixed_col] == fixed_val]
@@ -558,11 +567,13 @@ def cap_figures(table, plt):
                 if not len(d):
                     continue
                 for col, name in algs:
-                    axes[i][0].plot(d[x], d[col], ls=ls, marker="o", ms=4, lw=2, color=COLOR[name], label=f"{name}, {vname}")
+                    thin = name == "Interval"          # sits on top of the MILP line almost everywhere
+                    axes[i][0].plot(d[x], d[col], ls=ls, marker="x" if thin else "o", ms=5 if thin else 4, lw=1 if thin else 2,
+                                    color=COLOR[name], label=f"{name}, {vname}")
                 axes[i][1].plot(d[x], d["OPT"], ls=ls, marker="o", ms=4, lw=2, color=COLOR["OPT"], label=f"OPT, {vname}")
                 axes[i][2].plot(d[x], d["k1_MILP_mu"], ls=ls, marker="o", ms=4, lw=2, color=COLOR["MILP"], label=f"MILP, {vname}")
                 axes[i][2].plot(d[x], d["k1_OPT"], ls=ls, marker="s", ms=3, lw=1, color=COLOR["OPT"], label=f"OPT, {vname}")
-            axes[i][0].set_title(f"{label}: disparity of MILP and Approx", fontsize=8.5)
+            axes[i][0].set_title(f"{label}: disparity of MILP, Interval and Approx", fontsize=8.5)
             axes[i][1].set_title("disparity of OPT", fontsize=8.5)
             axes[i][2].set_title("slots given to group 1", fontsize=8.5)
             for ax in axes[i]:
@@ -590,6 +601,8 @@ def milp_tl_figure(table, plt):
         xs = np.arange(len(d)); labels = ["exact" if t == 0 else f"{t:g} s" for t in d["milp_tl"]]
         axes[0][j].plot(xs, d["MILP_mu"], marker="o", ms=5, lw=2, color=COLOR["MILP"], label="MILP")
         axes[0][j].axhline(d["Approx_mu"].mean(), ls="--", color=COLOR["Approx"], label="Approx (no limit)")
+        if "Interval_mu" in d and d["Interval_mu"].notna().any():
+            axes[0][j].axhline(d["Interval_mu"].mean(), ls="-.", color=COLOR["Interval"], label="Interval rounding")
         if d["DP_mu"].notna().any():
             axes[0][j].axhline(d["DP_mu"].mean(), ls=":", color=COLOR["DP"], label="DP (exact)")
         axes[1][j].plot(xs, d["seconds_MILP_mu_true"], marker="o", ms=5, lw=2, color=COLOR["MILP"], label="MILP")
@@ -616,12 +629,13 @@ def noise_expected_figure(table, plt):
     for j, (rule, template) in enumerate(rules):
         d = sub[sub["rule"] == rule].sort_values("noise"); ax = axes[0][j]
         xs = np.arange(len(d))
-        for a in ("OPT", "DP", "Approx", "MILP"):
+        for a in ("OPT", "DP", "Approx", "MILP", "Interval"):
             col = f"{a}_pred"
             if col in d and d[col].notna().any():
                 ax.plot(xs, d[col], marker="o", ms=4, lw=2, color=COLOR[a], label=f"{a} on predictions")
-        for col, name, ls in (("MILP_mu", "MILP", "-"), ("Approx_mu", "Approx", "--")):
-            ax.axhline(d[col].mean(), ls=ls, lw=1.2, color=COLOR[name], alpha=0.7, label=f"{name} on true mu")
+        for col, name, ls in (("MILP_mu", "MILP", "-"), ("Approx_mu", "Approx", "--"), ("Interval_mu", "Interval", "-.")):
+            if col in d and d[col].notna().any():
+                ax.axhline(d[col].mean(), ls=ls, lw=1.2, color=COLOR[name], alpha=0.7, label=f"{name} on true mu")
         ax.plot(xs, d["OPT"], ls=":", lw=1.5, color=COLOR["OPT"], label="OPT on true p")
         ax.set_xticks(xs); ax.set_xticklabels([f"{n:g}\nRMSE {r:.2f}" for n, r in zip(d["noise"], d["rmse_expected"])], fontsize=8)
         ax.set_xlabel("sd of feature noise"); ax.set_title(_rule_label(template, d), fontsize=9); ax.grid(alpha=0.25)
@@ -630,9 +644,42 @@ def noise_expected_figure(table, plt):
     fig.tight_layout(); fig.savefig(out / "expected_noise.png", dpi=150); plt.close(fig)
 
 
+def eps_figure(table, plt):
+    """Utility tolerance sweep at n = 250, k = 25, q = 0.5 (expected need, no models): disparity of each
+    algorithm against eps, and the excess of Approx and Interval over the MILP optimum."""
+    out = SYN / "figures"
+    sub = table[(table["needs"] == "expected") & (table["models"] == 0) & (table["cap"] == 0) & (table["q"] == 0.5)
+                & (table["n"] == 250) & (table["k"] == 25) & table["k_frac"].isna() & table["MILP_mu"].notna()
+                & ~table["milp_tl"].isin([0.0, 2.5, 5.0])]
+    rules = [(r, t) for r, t in SWEEP_RULES if sub[sub["rule"] == r]["eps"].nunique() > 1]
+    if not rules:
+        return
+    fig, axes = plt.subplots(2, len(rules), figsize=(4.2 * len(rules), 6.4), squeeze=False)
+    for j, (rule, template) in enumerate(rules):
+        d = sub[sub["rule"] == rule].sort_values("eps")
+        ax = axes[0][j]
+        for col, name in SWEEP_ALGS:
+            if col in d and d[col].notna().any():
+                ax.plot(d["eps"], d[col], marker="o", ms=4, lw=2, color=COLOR[name], label=name)
+        ax.set_title(_rule_label(template, d), fontsize=9); ax.grid(alpha=0.25); ax.set_xscale("log")
+        ax.set_xticks(d["eps"]); ax.set_xticklabels([f"{v:g}" for v in d["eps"]], fontsize=8)
+        ax = axes[1][j]
+        for col, name in (("Approx_mu", "Approx"), ("Interval_mu", "Interval")):
+            if col in d and d[col].notna().any():
+                ax.plot(d["eps"], d[col] - d["MILP_mu"], marker="o", ms=4, lw=2, color=COLOR[name], label=f"{name} minus MILP")
+        if "Interval_bound" in d:
+            ax.plot(d["eps"], d["Interval_bound"], ls=":", lw=1.2, color=COLOR["Interval"], label="Interval bound (Thm 5)")
+        ax.set_yscale("symlog", linthresh=1e-4); ax.grid(alpha=0.25); ax.set_xscale("log"); ax.set_xlabel("utility tolerance eps")
+        ax.set_xticks(d["eps"]); ax.set_xticklabels([f"{v:g}" for v in d["eps"]], fontsize=8)
+    axes[0][0].set_ylabel("mean disparity on expected need"); axes[0][0].legend(fontsize=8)
+    axes[1][0].set_ylabel("excess over the MILP optimum\n(negative = within the MILP's tolerance)"); axes[1][0].legend(fontsize=8)
+    fig.suptitle(f"Utility tolerance (n = 250, k = 25, P(group 1) = 0.5, {int(sub['cohorts'].iloc[0])} cohorts)", fontsize=11)
+    fig.tight_layout(); fig.savefig(out / "expected_eps_sweep.png", dpi=150); plt.close(fig)
+
+
 def main():
     table = build_table()
-    cols = ["tag", "rmse_expected", "OPT", "DP_h", "DP_mu", "Approx_mu", "MILP_mu", "OPT_pred", "DP_pred", "Approx_pred", "seconds_DP", "seconds_Approx_mu_true", "seconds_MILP_mu_true"]
+    cols = ["tag", "rmse_expected", "OPT", "DP_h", "DP_mu", "Approx_mu", "Interval_mu", "MILP_mu", "OPT_pred", "DP_pred", "Approx_pred", "seconds_DP", "seconds_Approx_mu_true", "seconds_MILP_mu_true"]
     with pd.option_context("display.width", 300, "display.max_rows", 500):
         print(table[[c for c in cols if c in table]].round(3).to_string(index=False))
     try:
@@ -648,6 +695,7 @@ def main():
     cap_figures(table, plt)
     milp_tl_figure(table, plt)
     noise_expected_figure(table, plt)
+    eps_figure(table, plt)
     print(f"figures -> {SYN / 'figures'}")
 
 
