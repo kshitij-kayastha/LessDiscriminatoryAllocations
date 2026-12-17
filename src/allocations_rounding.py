@@ -244,6 +244,36 @@ def _rect_lp(l0, h0, a, l1, h1, b, F):
     return np.where(np.isnan(gmin), np.inf, val)
 
 
+def _lp_target(l0, h0, a, l1, h1, b, F, vals):
+    """Over the rectangle pairs whose LP value equals the minimum, the point of largest
+    total x + y with |x/a - y/b| <= that minimum (the note's Round: among minimisers
+    maximise x0 + x1). Returns (L, x*, y*)."""
+    L = float(vals.min())
+    best = None
+    for i, j in zip(*np.nonzero(vals <= L + 1e-12)):
+        lo0, hi0, lo1, hi1 = float(l0[i]), float(h0[i]), float(l1[j]), float(h1[j])
+        for x, y in ((hi0, min(hi1, b * (hi0 / a + L))), (min(hi0, a * (hi1 / b + L)), hi1)):
+            if y < max(lo1, b * (x / a - L)) - _TOL or x < max(lo0, a * (y / b - L)) - _TOL:
+                continue
+            if x + y < F - _TOL:
+                continue
+            if best is None or x + y > best[0] + 1e-12:
+                best = (x + y, x, y)
+    return L, (None if best is None else (best[1], best[2]))
+
+
+def _bracket(tot, handles, target):
+    """Indices of the endpoints nearest below and above a target total."""
+    order = np.argsort(tot, kind="stable")
+    j = int(np.searchsorted(tot[order], target - _TOL))
+    out = []
+    if j > 0:
+        out.append(int(order[j - 1]))
+    if j < len(order):
+        out.append(int(order[j]))
+    return out
+
+
 def _single_swaps(p, msk, direction):
     """All (selected i, unselected j) swaps that move the total in `direction` (+1 up, -1 down):
     returns arrays (i, j, delta) with delta the change in total."""
@@ -334,13 +364,29 @@ def _exchange(groups, masks, counts, k, F):
     return best[2], best[0], -best[1], improved
 
 
+def split_penalty(a, b, n0, n1, bounds, M=1.0, w=0.0):
+    """P(c) of the learned-needs note (Algorithm 2): B(c) + w sqrt(1/c0 + 1/c1) with
+    B(c) = min(M, b0 sqrt(n0/c0) + b1 sqrt(n1/c1)); bounds = (b0, b1) are per-group
+    RMSE bounds on the predicted need, M the range of the need. Returns (P, B)."""
+    b0, b1 = bounds
+    B = min(float(M), b0 * sqrt(n0 / a) + b1 * sqrt(n1 / b))
+    return B + w * sqrt(1.0 / a + 1.0 / b), B
+
+
 def solve_interval(groups, probabilities, needs, k, utility_requirement, *, minima=(1, 1),
-                   resolution=None, exchange=True, certificate=True):
+                   resolution=None, exchange=True, certificate=True, penalties=None, candidates="lp"):
     """Algorithm 2 (interval rounding) with the final exchange rule.
     groups: two index lists; needs must equal probabilities (binary need, mu = p).
     Returns (sorted selected indices or None if infeasible, info) with the disparity,
     utility, split (count for group 0), resolution m, the bound of Theorem 5, the LP
-    certificate (a lower bound on the integral optimum) and timings."""
+    certificate (a lower bound on the integral optimum), the per-split table and timings.
+    penalties: optional list of {"name", "b": (b0, b1), "M", "w"}; for each, the split
+    is chosen by predicted disparity + split_penalty (Algorithm 2 of the learned-needs
+    note) over the same candidates, reported in info["penalised"] with its own lower
+    bound L_P = min_c (L_c + P(c)); the plain answer is unchanged.
+    candidates: "lp" (default: per split, only the endpoints bracketing the highest-utility
+    optimum of the split LP, the note's Round lines 4-6), "endpoints" (the endpoint pairs
+    nearest to equal means) or "both" (the better of the two per split)."""
     p = np.asarray(probabilities, dtype=np.float64)
     mu = np.asarray(needs, dtype=np.float64)
     if not np.allclose(p, mu, atol=1e-9):
@@ -356,7 +402,8 @@ def solve_interval(groups, probabilities, needs, k, utility_requirement, *, mini
     bound = (R + min(R, max(r - float(p.min()), 0.0))) / (2 * m)
     a_min, a_max = max(l0, k - n1), min(n0, k - l1)
     info = {"m": m, "R": R, "bound": bound, "splits": 0, "candidates": 0, "states": 0,
-            "certificate": np.inf, "exchange_improved": False}
+            "certificate": np.inf, "exchange_improved": False, "table": [], "penalised": [], "lp_candidate_won": 0}
+    penalties = list(penalties or [])
     if a_min > a_max:
         return None, {**info, "disparity": np.inf, "utility": 0.0, "split": None, "seconds": perf_counter() - started}
 
@@ -384,6 +431,7 @@ def solve_interval(groups, probabilities, needs, k, utility_requirement, *, mini
 
     best = None                                                    # (disparity, -utility, a, masks)
     n_cand = 0
+    table = []                                                     # per feasible split: (a, d, u, L_c, masks)
     for a in range(a_min, a_max + 1):
         b = k - a
         x, hx = G[0].endpoints(a)
@@ -410,27 +458,66 @@ def solve_interval(groups, probabilities, needs, k, utility_requirement, *, mini
             continue
         d, u = float(gap[row, col]), float(util[row, col])
         masks = [G[0].mask(hx[col]), G[1].mask(hy[order[cand_pos[row, col]]])]
-        if exchange:
+        if candidates == "lp":
+            d, u, masks = np.inf, 0.0, None
+        elif exchange:
             masks, d, u, imp = _exchange(G, masks, (a, b), k, F)
             info["exchange_improved"] = info["exchange_improved"] or imp
+        # the LP of this split over the merged intervals: its value L_c (a lower bound) and the
+        # highest-utility optimum, bracketed by real endpoints (the note's Round, lines 4-6)
+        l0i, h0i = G[0].intervals(a)
+        l1i, h1i = G[1].intervals(b)
+        Lc, target = _lp_target(l0i, h0i, a, l1i, h1i, b, F,
+                                _rect_lp(l0i[:, None], h0i[:, None], a, l1i[None, :], h1i[None, :], b, F))
+        if target is not None and candidates != "endpoints":
+            xs, ys = target
+            alt = None
+            for i0 in _bracket(x, hx, xs):
+                for i1 in _bracket(y, hy, ys):
+                    if x[i0] + y[i1] < F - _TOL:
+                        continue
+                    d2, u2 = abs(x[i0] / a - y[i1] / b), x[i0] + y[i1]
+                    if alt is None or (round(d2, 12), -u2) < (round(alt[0], 12), -alt[1]):
+                        alt = (d2, u2, [G[0].mask(hx[i0]), G[1].mask(hy[i1])])
+            if alt is not None:
+                m2 = alt[2]
+                d2, u2 = alt[0], alt[1]
+                if exchange:
+                    m2, d2, u2, imp = _exchange(G, m2, (a, b), k, F)
+                    info["exchange_improved"] = info["exchange_improved"] or imp
+                if (round(d2, 12), -u2) < (round(d, 12), -u):
+                    info["lp_candidate_won"] += 1
+                    d, u, masks = d2, u2, m2
+        if masks is None:
+            continue
+        table.append((a, d, u, Lc, masks))
         if best is None or d < best[0] - 1e-12 or (abs(d - best[0]) <= 1e-12 and u > -best[1] + 1e-12):
             best = (d, -u, a, masks)
     info["candidates"] = n_cand
+    info["table"] = [{"split": a, "disparity": d, "utility": u, "lower": Lc} for a, d, u, Lc, _ in table]
+    info["certificate"] = min((t[3] for t in table), default=np.inf)
     t_search = perf_counter() - started - t_build
 
-    if certificate:
-        L = np.inf
-        for a in range(a_min, a_max + 1):
-            b = k - a
-            l0i, h0i = G[0].intervals(a)
-            l1i, h1i = G[1].intervals(b)
-            vals = _rect_lp(l0i[:, None], h0i[:, None], a, l1i[None, :], h1i[None, :], b, F)
-            L = min(L, float(vals.min()))
-        info["certificate"] = L
+    def lists(masks):
+        return sorted(int(i) for i in np.concatenate([G[0].idx[masks[0]], G[1].idx[masks[1]]]))
+
+    for pen in penalties:                                          # Algorithm 2 of the learned-needs note
+        M_, w_ = pen.get("M", 1.0), pen.get("w", 0.0)
+        P = {a: split_penalty(a, k - a, n0, n1, pen["b"], M_, w_) for a, *_ in table}
+        out = {"name": pen.get("name", "penalised"), "b": tuple(pen["b"]), "M": M_, "w": w_, "selected": None,
+               "disparity": np.inf, "utility": 0.0, "split": None, "lower": np.inf, "penalty": np.nan, "B": np.nan}
+        if table:
+            a, d, u, Lc, masks = min(table, key=lambda t: (round(t[1] + P[t[0]][0], 12), -t[2], t[0]))
+            out.update({"selected": lists(masks), "disparity": d, "utility": u, "split": a,
+                        "penalty": P[a][0], "B": P[a][1],
+                        "lower": min(t[3] + P[t[0]][0] for t in table)})
+        if best is not None:
+            out["penalty_at_plain"], out["B_at_plain"] = P[best[2]]
+        info["penalised"].append(out)
+
     info.update({"seconds": perf_counter() - started, "seconds_build": t_build, "seconds_search": t_search})
     if best is None:
         return None, {**info, "disparity": np.inf, "utility": 0.0, "split": None}
     d, neg_u, a, masks = best
-    sel = sorted(int(i) for i in np.concatenate([G[0].idx[masks[0]], G[1].idx[masks[1]]]))
     info.update({"disparity": d, "utility": -neg_u, "split": a})
-    return sel, info
+    return lists(masks), info

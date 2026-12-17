@@ -143,6 +143,36 @@ def summarise_run(path, prefix):
         if a in piv["k_0"]:
             row[f"split_dist_{a}"] = (piv["k_0"][a] - piv["k_0"]["OPT"]).abs().mean()
     row["OPT_excludes_group_pred"] = float(excl[opt["model"] > 0].mean())
+    if "Hindsight" in p_disp:   # learned-needs note: excess over the two oracles under the predicted floor
+        pv = df[df["model"] > 0].pivot_table(index=["cohort", "model"], columns="algorithm",
+                                             values=["absolute_disparity", "disparity_expected", "k_0"])
+        D, E, K0 = pv["absolute_disparity"], pv["disparity_expected"], pv["k_0"]
+        for a in LEARNED_ALGS:
+            if a in D:
+                row[f"exh_{a}"] = (D[a] - D["Hindsight"]).mean()
+                row[f"exmu_{a}"] = (E[a] - E["CondMean"]).mean() if "CondMean" in E else np.nan
+                row[f"exh_{a}_sd"] = (D[a] - D["Hindsight"]).std()
+                row[f"exmu_{a}_sd"] = (E[a] - E["CondMean"]).std() if "CondMean" in E else np.nan
+                row[f"dmu_{a}"] = E[a].mean()          # absolute disparity on the true expected need
+                row[f"dh_{a}"] = D[a].mean()           # and on the realised outcomes
+                row[f"k0_{a}"] = K0[a].mean()
+                if "Interval" in K0:
+                    row[f"splitdiff_{a}"] = float((K0[a] != K0["Interval"]).mean())
+                    row[f"k0dist_{a}"] = (K0[a] - K0["Interval"]).abs().mean()
+        for a in ("CondMean", "Hindsight", "OPT"):
+            if a in E:
+                row[f"dmu_{a}"] = E[a].mean(); row[f"dh_{a}"] = D[a].mean(); row[f"k0_{a}"] = K0[a].mean()
+        for a in LEARNED_ALGS[3:]:
+            r = df[(df["model"] > 0) & (df["algorithm"] == a)]
+            if len(r):
+                for c in ("pen_b0", "pen_b1", "pen_B", "pen_P", "pen_lower", "pen_P_plain"):
+                    row[f"{c}_{a}"] = r[c].mean()
+        iv = df[(df["model"] > 0) & (df["algorithm"] == "Interval")]
+        if len(iv):
+            row["gamma_pred"] = (iv["disparity_given"] - iv["interval_certificate"]).mean()
+            row["L_pred"] = iv["interval_certificate"].mean()
+            row["rho_pred"] = iv["interval_bound"].mean()
+        row["CondMean_timeouts"] = float(df[(df["algorithm"] == "CondMean")].get("splits_timed_out", pd.Series(dtype=float)).fillna(0).gt(0).mean())
     # per-cohort model spread of the approximation on predictions (step D)
     ap = df[(df["model"] > 0) & (df["algorithm"] == "Approx")].groupby("cohort")["absolute_disparity"]
     row["Approx_pred_within_cohort_sd"] = ap.std().mean()
@@ -466,6 +496,71 @@ def noise_figures(table, plt):
     fig.tight_layout(); fig.savefig(out / "stepI_model_methods.png", dpi=150); plt.close(fig)
 
 
+LEARNED_ALGS = ("Approx", "Interval", "Interval-end", "Interval-P-oracle", "Interval-P-oracle-w", "Interval-P-val", "Interval-P-val-w")
+LEARNED_STYLE = {"Approx": dict(color="#e0812a", lw=2), "Interval": dict(color="#7b4fb0", lw=2.2),
+                 "Interval-end": dict(color="#b39ddb", lw=1.4, ls="--"),
+                 "Interval-P-oracle": dict(color="#2a9d5c", lw=1.6, ls="--"),
+                 "Interval-P-oracle-w": dict(color="#1f5fbf", lw=1.6, ls="-."),
+                 "Interval-P-val": dict(color="#222222", lw=1.2, ls=":"),
+                 "Interval-P-val-w": dict(color="#c0392b", lw=1.6, ls=":")}
+LEARNED_LABEL = {"Approx": "Approx", "Interval": "Interval (Alg. 1)", "Interval-end": "Interval, endpoint search",
+                 "Interval-P-oracle": "penalised, oracle b, w=0",
+                 "Interval-P-oracle-w": "penalised, oracle b, w=w_eta", "Interval-P-val": "penalised, validation b",
+                 "Interval-P-val-w": "penalised, validation b, w=w_eta"}
+LEARNED_RULES = (("group_shift", False, "binary need, model without the group"),
+                 ("group_shift", True, "binary need, model with the group"),
+                 ("logit", False, "continuous need mu = p (Bernoulli outcomes)"))
+
+
+def _learned_sweep(table, x, xlabel, fname, title, plt, logx=False):
+    """Rows: rule variants; columns: q 0.5 / 0.9 x (excess vs cond. mean, excess vs hindsight)."""
+    out = SYN / "figures"
+    sub = table[(table["needs"] == "realised") & table["exh_Interval"].notna()]
+    rows = [(r, wg, lab) for r, wg, lab in LEARNED_RULES if sub[(sub["rule"] == r) & (sub["withgroup"] == wg)][x].nunique() > 1]
+    if not rows:
+        return
+    qs = sorted(sub["q"].unique())
+    cols = [(q, which) for q in qs for which in ("exmu", "exh")]
+    fig, axes = plt.subplots(len(rows), len(cols), figsize=(3.6 * len(cols), 2.9 * len(rows)), squeeze=False)
+    for i, (rule, wg, lab) in enumerate(rows):
+        for j, (q, which) in enumerate(cols):
+            ax = axes[i][j]
+            d = sub[(sub["rule"] == rule) & (sub["withgroup"] == wg) & (sub["q"] == q)].sort_values(x)
+            for a in LEARNED_ALGS:
+                c = f"{which}_{a}"
+                if c in d and d[c].notna().any():
+                    ax.plot(d[x], d[c], marker="o", ms=3.5, label=LEARNED_LABEL[a], **LEARNED_STYLE[a])
+            if which == "exmu" and "rho_pred" in d:
+                ax.plot(d[x], d["rho_pred"], color="#7b4fb0", lw=1, ls=":", alpha=0.6, label="rounding bound rho")
+            ax.axhline(0, color="#999", lw=0.8)
+            which_lab = "cond. mean (on mu)" if which == "exmu" else "hindsight (on h)"
+            ax.set_title(f"{lab}\nP(group 1) = {q:g}: excess vs {which_lab}", fontsize=8)
+            ax.grid(alpha=0.25)
+            if logx:
+                ax.set_xscale("log"); ax.minorticks_off()
+            ax.set_xticks(d[x]); ax.set_xticklabels([f"{v:g}" for v in d[x]], fontsize=7)
+            if i == len(rows) - 1:
+                ax.set_xlabel(xlabel)
+    axes[0][0].set_ylabel("mean excess disparity"); axes[0][0].legend(fontsize=6.5)
+    fig.suptitle(title, fontsize=11)
+    fig.tight_layout(); fig.savefig(out / fname, dpi=150); plt.close(fig)
+
+
+def learned_figures(table, plt):
+    t = table[(table["needs"] == "realised") & (table["models"] == 5) & table.get("exh_Interval", pd.Series(dtype=float)).notna()]
+    if not len(t):
+        return
+    base = t[(t["noise"] == 0) & (t["n"] == 250) & (t["k"] == 25)]
+    _learned_sweep(base, "train", "training set size N", "learned_train_sweep.png",
+                   "Learned scores: excess disparity against the training size (n = 250, k = 25, 10 cohorts x 5 models)", plt, logx=True)
+    ks = t[(t["noise"] == 0) & (t["n"] == 500) & (t["train"] == 2000)]
+    _learned_sweep(ks, "k", "resources k", "learned_k_sweep.png",
+                   "Learned scores: excess disparity against k (n = 500, N = 2000, 10 cohorts x 5 models)", plt)
+    nz = t[(t["n"] == 250) & (t["k"] == 25) & (t["train"] == 2000)]
+    _learned_sweep(nz, "noise", "feature noise sd", "learned_noise_sweep.png",
+                   "Learned scores: excess disparity against feature noise (n = 250, k = 25, N = 2000, 10 cohorts x 5 models)", plt)
+
+
 SWEEP_ALGS = (("OPT", "OPT"), ("DP_mu", "DP"), ("Approx_mu", "Approx"), ("MILP_mu", "MILP"), ("Interval_mu", "Interval"))
 SWEEP_RULES = (("group_shift", "binary need 0/1 (group_shift {rate_0:g} / {rate_1:g})"), ("logit", "continuous need mu = p (logit, rate {rate:g})"),
                ("count", "need in [0, {bound:g}] (count, shift {shift_0:g} / {shift_1:g})"))
@@ -696,6 +791,7 @@ def main():
     milp_tl_figure(table, plt)
     noise_expected_figure(table, plt)
     eps_figure(table, plt)
+    learned_figures(table, plt)
     print(f"figures -> {SYN / 'figures'}")
 
 

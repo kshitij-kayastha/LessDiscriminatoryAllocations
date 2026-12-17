@@ -130,3 +130,93 @@ class IntervalTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+import pytest
+from contextlib import nullcontext
+
+
+def subtests_or_plain(*args):
+    return nullcontext()
+
+
+# ---- learned-needs note: the penalised split choice (Algorithm 2) -------------------------
+
+def test_split_penalty_formula():
+    from src.allocations_rounding import split_penalty
+    P, B = split_penalty(5, 20, 50, 200, (0.1, 0.2), M=1.0, w=0.0)
+    assert B == pytest.approx(0.1 * np.sqrt(10) + 0.2 * np.sqrt(10)) and P == B
+    P, B = split_penalty(5, 20, 50, 200, (0.5, 0.5), M=1.0, w=2.0)
+    assert B == 1.0 and P == pytest.approx(1.0 + 2.0 * np.sqrt(1 / 5 + 1 / 20))
+
+
+def test_penalised_choice_matches_theory():
+    """Zero bounds reproduce the plain answer; otherwise the penalised list is a feasible
+    candidate of its split, d_Z + P(c_Z) is the smallest penalised value over the splits,
+    and the note's (1) gives d_Z + P(c_Z) <= L_P + rho."""
+    rng = np.random.default_rng(7)
+    for trial in range(40):
+        n, k = int(rng.integers(12, 40)), int(rng.integers(4, 12))
+        p = np.round(rng.random(n), 3)
+        group = rng.integers(0, 2, n)
+        if group.sum() < 2 or (1 - group).sum() < 2:
+            continue
+        groups = [np.flatnonzero(group == g).tolist() for g in (0, 1)]
+        F = float(np.sort(p)[::-1][:k].sum() - k * 0.1)
+        b = (float(rng.random() * 0.3), float(rng.random() * 0.3))
+        pens = [{"name": "zero", "b": (0.0, 0.0), "M": 1.0, "w": 0.0},
+                {"name": "b", "b": b, "M": 1.0, "w": 0.0},
+                {"name": "bw", "b": b, "M": 1.0, "w": 0.7}]
+        sel, info = solve_interval(groups, p, p, k, F, resolution="k", penalties=pens)
+        if sel is None:
+            assert all(o["selected"] is None for o in info["penalised"])
+            continue
+        zero, with_b, with_bw = info["penalised"]
+        assert zero["selected"] == sel and zero["split"] == info["split"]
+        table = {t["split"]: t for t in info["table"]}
+        for out in (with_b, with_bw):
+            with subtests_or_plain(trial, out["name"]):
+                s = out["selected"]
+                assert len(s) == k and p[s].sum() >= F - 1e-9
+                assert 0 < group[s].sum() < k
+                assert int((group[s] == 0).sum()) == out["split"]
+                row = table[out["split"]]
+                assert out["disparity"] == pytest.approx(row["disparity"]) and out["utility"] == pytest.approx(row["utility"])
+                from src.allocations_rounding import split_penalty
+                vals = [t["disparity"] + split_penalty(a, k - a, len(groups[0]), len(groups[1]), out["b"], out["M"], out["w"])[0]
+                        for a, t in table.items()]
+                assert out["disparity"] + out["penalty"] == pytest.approx(min(vals))
+                assert out["lower"] <= out["disparity"] + out["penalty"] + 1e-9
+                assert out["disparity"] + out["penalty"] <= out["lower"] + info["bound"] + 1e-9
+                assert out["penalty_at_plain"] == pytest.approx(
+                    split_penalty(info["split"], k - info["split"], len(groups[0]), len(groups[1]), out["b"], out["M"], out["w"])[0])
+
+
+def test_split_table_brackets_bruteforce():
+    """Per split: L_c <= brute-force optimum at that split <= d_c <= L_c + rho."""
+    from itertools import combinations
+    rng = np.random.default_rng(3)
+    for trial in range(25):
+        n, k = int(rng.integers(8, 14)), int(rng.integers(3, 6))
+        p = np.round(rng.random(n), 3)
+        group = rng.integers(0, 2, n)
+        if group.sum() < 2 or (1 - group).sum() < 2:
+            continue
+        groups = [np.flatnonzero(group == g).tolist() for g in (0, 1)]
+        F = float(np.sort(p)[::-1][:k].sum() - k * 0.1)
+        sel, info = solve_interval(groups, p, p, k, F, resolution="k")
+        best = {}
+        for S in combinations(range(n), k):
+            S = list(S)
+            a = int((group[S] == 0).sum())
+            if 0 < a < k and p[S].sum() >= F - 1e-9:
+                d = abs(p[S][group[S] == 0].mean() - p[S][group[S] == 1].mean())
+                best[a] = min(best.get(a, np.inf), d)
+        for t in info["table"]:
+            a = t["split"]
+            assert a in best
+            assert t["lower"] <= best[a] + 1e-9
+            assert best[a] <= t["disparity"] + 1e-9
+            assert t["disparity"] <= t["lower"] + info["bound"] + 1e-9
+        assert set(best) == {t["split"] for t in info["table"]}
+

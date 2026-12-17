@@ -92,12 +92,35 @@ def _row(common, name, model, result, group, score, h, mu_true, mu_given, p):
             "disparity_realised": disparity(h, group, sel), "disparity_expected": disparity(mu_true, group, sel)}
 
 
+def learned_penalties(learned, model, group, mu_given, mu_true):
+    """The Algorithm 2 penalties for one model row (none on the truth row): per-group
+    RMSE bounds b_g from (a) the oracle, the actual pool RMSE of the model's need against
+    the true expected need, with w = 0 (Table 1 row 1) and with w = w_eta (row 3), and
+    (b) the validation formula (5) of the note, a_g + M sqrt(log(4/delta)) (v_g^-1/2 + n_g^-1/2),
+    with w = 0 (row 2) and with w = w_eta. Returns a list for solve_interval(penalties=...)."""
+    if learned is None or model == 0:
+        return None
+    M = float(learned["M"])
+    n_g = np.array([(group == g).sum() for g in (0, 1)], float)
+    oracle = tuple(float(np.sqrt(np.mean((mu_given[group == g] - mu_true[group == g]) ** 2))) for g in (0, 1))
+    out = [{"name": "oracle", "b": oracle, "M": M, "w": 0.0},
+           {"name": "oracle-w", "b": oracle, "M": M, "w": float(learned["w"])}]
+    if learned.get("val_rmse") is not None:
+        a = np.asarray(learned["val_rmse"])[model - 1]
+        v = np.asarray(learned["val_counts"], float)
+        slack = M * np.sqrt(np.log(4.0 / learned["delta"])) * (v ** -0.5 + n_g ** -0.5)
+        bval = tuple(float(min(M, x)) for x in a + slack)
+        out.append({"name": "val", "b": bval, "M": M, "w": 0.0})
+        out.append({"name": "val-w", "b": bval, "M": M, "w": float(learned["w"])})
+    return out
+
+
 SCALE = 10   # DP-x10: the DP on rint(SCALE * mu), a finer integer grid than rint(mu) for few-level needs
 BINARY_RULES = ("feature", "linear", "group_shift")   # rules whose expected need is 0/1
 
 
 def solve_cohort(cohort_id, cohort, P, MU, k, eval_models, lp_solver, qualified=None, binary=False, scaled=False,
-                 *, score_on="realised", milp=None, dp_max_k=None, eps=EPS, interval=None):
+                 *, score_on="realised", milp=None, dp_max_k=None, eps=EPS, interval=None, learned=None):
     """cohort: DataFrame; P, MU: (M, n) predictions for its rows; qualified: bool mask
     for the multiplicity metrics (default: realised need >= 1).
     score_on: "realised" scores absolute_disparity on h (the default), "expected" on
@@ -105,7 +128,13 @@ def solve_cohort(cohort_id, cohort, P, MU, k, eval_models, lp_solver, qualified=
     milp: None, or {"time_limit": seconds or None, "solver": "gurobi"|"highs"} to add
     the MILP. dp_max_k: skip the DP (no row) when k exceeds it. eps: utility tolerance
     (floor = top-k sum - k * eps). interval: None, or the resolution ("auto", "k", "sqrt"
-    or an integer) of the interval rounding, run whenever the given need equals p."""
+    or an integer) of the interval rounding, run whenever the given need equals p.
+    learned: None, or (model rows only) the learned-needs note's extras: {"M": range of
+    the need, "w": outcome-noise weight w_eta, "delta", "val_rmse": (models, 2) RMSE of
+    each model against the realised need on a fresh validation set per group,
+    "val_counts": (2,), "time_limit", "solver"}. Adds the two oracles under the
+    PREDICTED utility floor (Hindsight on h, CondMean on mu) and the penalised
+    interval rule (Algorithm 2) with three error-bound sources."""
     ids = cohort["person_id"].to_numpy()
     group = cohort["group"].to_numpy()
     h = cohort["true_need"].to_numpy(int)
@@ -154,12 +183,46 @@ def solve_cohort(cohort_id, cohort, P, MU, k, eval_models, lp_solver, qualified=
             groups_idx = [np.flatnonzero(group == g).tolist() for g in (0, 1)]
             top = np.argsort(-p, kind="stable")[:k]
             floor = float(p[top].sum() - k * eps)
-            sel, info = solve_interval(groups_idx, p, p, k, floor, resolution=interval)
+            penalties = learned_penalties(learned, model, group, mu_given, mu_true)
+            sel, info = solve_interval(groups_idx, p, p, k, floor, resolution=interval, penalties=penalties, candidates="lp")
             res = DPResult("infeasible", None, "no feasible split", floor) if sel is None else \
                 DPResult("feasible", tuple(sel), "", floor, info["utility"], info["disparity"])
             record("Interval", model, res, mu_given, p, info["seconds"],
                    {**extra, "interval_m": info["m"], "interval_bound": info["bound"], "interval_certificate": info["certificate"],
-                    "interval_states": info["states"], "interval_exchange": info["exchange_improved"]})
+                    "interval_states": info["states"], "interval_exchange": info["exchange_improved"],
+                    "interval_splits": info["splits"]})
+            for out in info["penalised"]:   # Algorithm 2 of the learned-needs note: same candidates, penalised split choice
+                res = DPResult("infeasible", None, "no feasible split", floor) if out["selected"] is None else \
+                    DPResult("feasible", tuple(out["selected"]), "", floor, out["utility"], out["disparity"])
+                record(f"Interval-P-{out['name']}", model, res, mu_given, p, info["seconds"],
+                       {**extra, "interval_m": info["m"], "interval_bound": info["bound"], "interval_certificate": info["certificate"],
+                        "pen_b0": out["b"][0], "pen_b1": out["b"][1], "pen_M": out["M"], "pen_w": out["w"],
+                        "pen_P": out["penalty"], "pen_B": out["B"], "pen_lower": out["lower"],
+                        "pen_P_plain": out.get("penalty_at_plain", np.nan), "pen_B_plain": out.get("B_at_plain", np.nan)})
+            if learned is not None and model > 0:   # the endpoint search as well: lowest predicted disparity, any utility
+                sel, info = solve_interval(groups_idx, p, p, k, floor, resolution=interval, candidates="both")
+                res = DPResult("infeasible", None, "no feasible split", floor) if sel is None else \
+                    DPResult("feasible", tuple(sel), "", floor, info["utility"], info["disparity"])
+                record("Interval-end", model, res, mu_given, p, info["seconds"],
+                       {**extra, "interval_m": info["m"], "interval_bound": info["bound"], "interval_certificate": info["certificate"]})
+        if learned is not None and model > 0:   # the note's two oracles, both under the PREDICTED utility floor
+            t0 = time.perf_counter()
+            res = kk_dp(ids, group, needs_h, p, k=k, epsilon=eps)
+            record("Hindsight", model, res, mu_given, p, time.perf_counter() - t0, extra)
+            t0 = time.perf_counter()
+            if np.allclose(mu_true, np.rint(mu_true)):
+                res = kk_dp(ids, group, np.rint(mu_true).astype(int), p, k=k, epsilon=eps)
+                record("CondMean", model, res, mu_given, p, time.perf_counter() - t0, extra)
+            else:
+                groups_idx = [np.flatnonzero(group == g).tolist() for g in (0, 1)]
+                top = np.argsort(-p, kind="stable")[:k]
+                floor = float(p[top].sum() - k * eps)
+                sel, info = solve_milp(groups_idx, p, mu_true, k, floor, time_limit=learned.get("time_limit", 1.0),
+                                       solver=learned.get("solver", "gurobi"))
+                res = DPResult("infeasible", None, "no feasible split", floor) if sel is None else \
+                    DPResult("time_limit" if info["splits_timed_out"] else "optimal", tuple(sel), "", floor,
+                             info["utility"], info["disparity"])
+                record("CondMean", model, res, mu_given, p, info["seconds"], {**extra, "splits_timed_out": info["splits_timed_out"]})
         if milp is not None:
             run_milp(model, p, mu_given, extra)
         if scaled:   # the DP on a finer integer grid of the same expected need
@@ -182,6 +245,7 @@ def solve_cohort(cohort_id, cohort, P, MU, k, eval_models, lp_solver, qualified=
             record("DP-mu", model, res, mu_given, p, time.perf_counter() - t0, extra)
         return dp_row, ap_row
 
+    needs_h = h
     rmse_h = float(np.sqrt(np.mean((mu_true - h) ** 2)))
     if score_on == "realised":
         run(0, p_true, mu_true, h, {"rmse_expected": 0.0, "rmse_realised": rmse_h}, truth=True)
@@ -206,13 +270,21 @@ def solve_cohort(cohort_id, cohort, P, MU, k, eval_models, lp_solver, qualified=
     return rows, multiplicity
 
 
-ORDER = ("OPT", "DP", "MILP", "Approx", "Interval", "Approx-h", "DP-mu", "DP-x10", "Binary0", "Binary0-r2")
+PENALISED = ("Interval-P-oracle", "Interval-P-oracle-w", "Interval-P-val", "Interval-P-val-w")
+ORDER = ("OPT", "DP", "MILP", "Approx", "Interval", "Interval-end", *PENALISED, "Hindsight", "CondMean",
+         "Approx-h", "DP-mu", "DP-x10", "Binary0", "Binary0-r2")
 TRUTH_LABELS = {"OPT": "OPT (true p)", "DP": "DP on realised need h", "MILP": "MILP on expected need mu",
                 "Approx": "Approx on expected need mu", "Interval": "Interval rounding on mu = p", "Approx-h": "Approx on realised need h",
                 "DP-mu": "DP on rint(expected need)", "DP-x10": "DP on rint(10 x true need)",
                 "Binary0": "Binary0 (eps=0) on true p", "Binary0-r2": "Binary0 on true p rounded to 0.01"}
 PRED_LABELS = {"OPT": "OPT (predicted p)", "DP": "DP on rint(predicted need)", "MILP": "MILP on predicted need",
                "Approx": "Approx on predicted need", "Interval": "Interval rounding on predicted p", "DP-x10": "DP on rint(10 x predicted need)",
+               "Interval-end": "Interval, endpoint search (lowest predicted disparity)",
+               "Interval-P-oracle": "Interval, penalised split (oracle b, w=0)",
+               "Interval-P-oracle-w": "Interval, penalised split (oracle b, w=w_eta)",
+               "Interval-P-val": "Interval, penalised split (validation b, w=0)",
+               "Interval-P-val-w": "Interval, penalised split (validation b, w=w_eta)",
+               "Hindsight": "Hindsight: DP on h, predicted floor", "CondMean": "Cond. mean: optimum on mu, predicted floor",
                "Binary0": "Binary0 (eps=0) on predicted p", "Binary0-r2": "Binary0 on p rounded to 0.01"}
 
 
@@ -252,7 +324,7 @@ def summarise(df, mult):
                      f"exchange rule improved a split in {iv['interval_exchange'].astype(bool).mean():.0%} of cohorts")
     if has_pred:
         pred = df[df["model"] > 0].pivot_table(index=["cohort", "model"], columns="algorithm",
-                                               values=["absolute_disparity", "disparity_given", "utility", "seconds"])
+                                               values=["absolute_disparity", "disparity_given", "disparity_expected", "utility", "seconds", "k_0"])
         for a in [a for a in ORDER if a in pred["absolute_disparity"]]:
             block(pred, a, PRED_LABELS.get(a, a))
     lines.append("")
@@ -291,6 +363,27 @@ def summarise(df, mult):
             for a in [a for a in ("DP", "Approx", "MILP") if a in D]:
                 d = D[a].groupby("cohort").mean() - T["DP"]
                 lines.append(f"{a} on predictions minus the hindsight oracle: mean {d.mean():+.3f} (cost of predicting)")
+    if has_pred and "Hindsight" in D:
+        E = pred["disparity_expected"]
+        lines.append("")
+        lines.append("learned scores: excess over the oracles with the PREDICTED utility floor (mean over cohorts x models)")
+        lines.append(f"{'':40s} {'vs cond. mean (on mu)':>22s} {'vs hindsight (on h)':>20s} {'differs from Interval':>22s}")
+        ref = pred["k_0"]["Interval"] if "Interval" in pred["k_0"] else None
+        for a in [a for a in ("Approx", "MILP", "Interval", "Interval-end", *PENALISED) if a in D]:
+            e_mu = (E[a] - E["CondMean"]).mean() if "CondMean" in E else np.nan
+            e_h = (D[a] - D["Hindsight"]).mean()
+            diff = f"{(pred['k_0'][a] != ref).mean():.0%} of splits" if ref is not None and a != "Interval" else ""
+            lines.append(f"{PRED_LABELS.get(a, a):40s} {e_mu:+22.4f} {e_h:+20.4f} {diff:>22s}")
+        rows_p = df[(df["model"] > 0) & df["algorithm"].isin(PENALISED)]
+        if len(rows_p):
+            g = rows_p.groupby("algorithm")
+            lines.append("penalty terms (mean): " + "; ".join(
+                f"{a}: b=({r['pen_b0']:.3f}, {r['pen_b1']:.3f}) B(c)={r['pen_B']:.3f} P(c)={r['pen_P']:.3f} L_P={r['pen_lower']:.3f}"
+                for a, r in g[["pen_b0", "pen_b1", "pen_B", "pen_P", "pen_lower"]].mean().iterrows()))
+        iv = df[(df["model"] > 0) & (df["algorithm"] == "Interval")]
+        if len(iv):
+            lines.append(f"Interval on predictions: gamma = disparity - certificate {(iv['disparity_given'] - iv['interval_certificate']).mean():.4f}, "
+                         f"certificate L {iv['interval_certificate'].mean():.4f}, bound rho {iv['interval_bound'].mean():.4f}")
     fb = df.loc[df["algorithm"].str.startswith("Approx"), "fallback_impl"]
     if fb.any():
         lines.append(f"Kshitij's LP raised on {int(fb.sum())} of {len(fb)} approximation solves; ours used instead")
@@ -337,6 +430,9 @@ def main():
     ap.add_argument("--eps", type=float, default=EPS, help="utility tolerance: floor = top-k sum - k * eps")
     ap.add_argument("--interval", default="auto",
                     help="interval rounding resolution m: auto (min(k, 32)), k, sqrt, an integer, or off")
+    ap.add_argument("--val", type=int, default=1000, help="fresh labelled validation set for the error bound (0 = none)")
+    ap.add_argument("--delta", type=float, default=0.025, help="failure probability of the validation error bound")
+    ap.add_argument("--outcome-eta", type=float, default=0.025, help="outcome-noise failure probability: w_eta = M sqrt(log(4/eta)/2)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--n-jobs", type=int, default=-1)
     ap.add_argument("--out-dir", default="data/results/synthetic")
@@ -356,6 +452,7 @@ def main():
         pool = generate_pool(setting, args.n, args.cohorts, rng)
         P = MU = np.empty((0, len(pool)))
         eval_models = 0
+        learned = None
         print(f"[start] {setting.tag()} needs={args.needs} n={args.n} k={k} cohorts={args.cohorts} "
               f"mean expected need {pool['expected_need'].mean():.3f}"
               + (f", MILP time limit {args.milp_time_limit:g}" if milp else ""), flush=True)
@@ -368,6 +465,18 @@ def main():
         P, MU = predict_needs(models, levels, pool, setting)
         eval_models = args.eval_models
         pool_rmse = float(np.sqrt(np.mean((MU - pool["expected_need"].to_numpy())**2)))
+        M_need = float(setting.bound) if setting.rule == "count" else 1.0
+        learned = {"M": M_need, "w": M_need * np.sqrt(np.log(4.0 / args.outcome_eta) / 2.0), "delta": args.delta,
+                   "val_rmse": None, "val_counts": None,
+                   "time_limit": (args.milp_time_limit or None) if args.milp_time_limit is not None else 1.0,
+                   "solver": args.milp_solver}
+        if args.val:
+            val = observe(generate(setting, args.val, rng), setting, rng)
+            _, MU_val = predict_needs(models, levels, val, setting)
+            vg, vh = val["group"].to_numpy(), val["true_need"].to_numpy(float)
+            learned["val_rmse"] = np.stack([[float(np.sqrt(np.mean((MU_val[j, vg == g] - vh[vg == g]) ** 2))) for g in (0, 1)]
+                                            for j in range(len(models))])
+            learned["val_counts"] = np.array([(vg == g).sum() for g in (0, 1)])
         print(f"[start] {setting.tag()} needs={args.needs} n={args.n} k={k} cohorts={args.cohorts} models={len(models)} "
               f"train={args.train} pool RMSE(mu) {pool_rmse:.3f}, need rate {pool['true_need'].mean():.2f} in {time.time()-start:.0f}s", flush=True)
 
@@ -377,7 +486,8 @@ def main():
         rows = slice(c * args.n, (c + 1) * args.n)
         jobs.append(delayed(solve_cohort)(c, pool.iloc[rows].reset_index(drop=True), P[:, rows], MU[:, rows],
                                           k, eval_models, args.lp_solver, binary=binary, scaled=setting.rule == "count",
-                                          score_on=args.needs, milp=milp, dp_max_k=args.dp_max_k, eps=args.eps, interval=interval))
+                                          score_on=args.needs, milp=milp, dp_max_k=args.dp_max_k, eps=args.eps, interval=interval,
+                                          learned=None if expected else learned))
     with parallel_config(backend="loky", inner_max_num_threads=1):
         results = Parallel(n_jobs=args.n_jobs)(jobs)
     df = pd.DataFrame([r for rows, _ in results for r in rows])
