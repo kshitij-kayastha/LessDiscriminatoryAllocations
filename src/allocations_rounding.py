@@ -53,6 +53,17 @@ lower bound on D*, so `disparity - certificate` bounds the actual excess.
     from src.allocations_rounding import solve_interval
     selected, info = solve_interval(groups, p, p, k, floor)            # m = min(k, 32)
     selected, info = solve_interval(groups, p, p, k, floor, resolution=10)
+
+Separate qualification probability (needs beyond 0/1, 17 Dec). When `needs`
+differs from `probabilities`, the tables are built on the need (the disparity
+score) and the floor is checked on the probability total of each endpoint list,
+which the DP carries along. Per split the candidates are the feasible endpoint
+pairs nearest to equal mean need (a window around the equal-means position plus
+the feasible lists of largest and smallest need total), followed by the
+exchange step with the floor checked on the probability. The split LP, its
+bracketing candidate and the certificate need the floor in need units, so they
+are off in this mode (certificate NaN); the guarantee of Theorem 5 does not
+apply. Algorithm 2's penalty then uses M = the range of the need.
 """
 
 from math import ceil, sqrt
@@ -80,12 +91,14 @@ class _Group:
     """One group's scores sorted ascending, its DP cells for small counts and
     its path intervals for large counts."""
 
-    def __init__(self, idx, p, k, m, R, z, c_max):
+    def __init__(self, idx, p, k, m, R, z, c_max, u=None):
         order = np.argsort(p, kind="stable")
         self.idx = np.asarray(idx)[order]            # global indices, ascending p
-        self.p = np.asarray(p, float)[order]
+        self.p = np.asarray(p, float)[order]         # the score the tables are built on (the need)
+        self.u = self.p if u is None else np.asarray(u, float)[order]   # the utility (qualification probability)
         self.N = len(self.p)
         self.prefix = np.concatenate([[0.0], np.cumsum(self.p)])
+        self.uprefix = np.concatenate([[0.0], np.cumsum(self.u)])
         self.k, self.m, self.R, self.z = k, m, R, z
         self.c_max = int(c_max)
         self.c_dp = min(self.c_max, 2 * m - 1)       # counts handled by the DP
@@ -105,19 +118,22 @@ class _Group:
         lo = np.full((C + 1, W), np.inf)
         hi = np.full((C + 1, W), -np.inf)
         lo[0, 0] = hi[0, 0] = 0.0
+        lo_u = np.zeros((C + 1, W))                   # utility total of the list stored in each cell
+        hi_u = np.zeros((C + 1, W))
         excess = self.p - self.p[0]
         jr = np.arange(W)
         self.changed_lo, self.changed_hi = [], []
         for s in range(self.N):
-            e, ps = excess[s], self.p[s]
+            e, ps, us = excess[s], self.p[s], self.u[s]
             new_j = np.searchsorted(z, z[:W] + e, side="right") - 1
             new_j = np.minimum(new_j, J)
             starts = np.flatnonzero(np.diff(new_j, prepend=-1))
             uniq = new_j[starts]
             inv = np.repeat(np.arange(len(uniq)), np.diff(np.append(starts, W)))
-            for arr, red, better, changed in ((lo, np.minimum, np.less, self.changed_lo),
-                                               (hi, np.maximum, np.greater, self.changed_hi)):
+            for arr, red, better, changed, arr_u in ((lo, np.minimum, np.less, self.changed_lo, lo_u),
+                                                      (hi, np.maximum, np.greater, self.changed_hi, hi_u)):
                 old = arr[:-1].copy()                                   # counts 0..C-1 before this person
+                old_u = arr_u[:-1].copy()
                 seg = red.reduceat(old, starts, axis=1)                 # extreme per (count, new cell)
                 cand = seg + ps
                 cur = arr[1:, uniq]
@@ -128,10 +144,12 @@ class _Group:
                 arg = np.minimum.reduceat(np.where(eq, jr[None, :], W), starts, axis=1)
                 arr[1:, uniq] = np.where(imp, cand, cur)
                 rows, cols = np.nonzero(imp)
+                arr_u[rows + 1, uniq[cols]] = old_u[rows, arg[rows, cols]] + us
                 sid = (rows + 1) * W + uniq[cols]
                 order = np.argsort(sid, kind="stable")
                 changed.append((s, sid[order].astype(np.int64), arg[rows, cols][order].astype(np.int32)))
         self.lo, self.hi, self.W = lo, hi, W
+        self.lo_u, self.hi_u = lo_u, hi_u
         self.n_states = int(np.isfinite(lo).sum())
 
     def _backtrack(self, which, c, j):
@@ -183,6 +201,15 @@ class _Group:
         T = self._path_totals(c)
         cuts = self.path[c]
         return T[cuts], [("path", c, int(j)) for j in cuts]
+
+    def endpoint_utils(self, c):
+        """Utility totals of the lists behind endpoints(c), same order."""
+        if c <= self.c_dp:
+            reach = np.flatnonzero(np.isfinite(self.lo[c]))
+            return np.concatenate([self.lo_u[c, reach], self.hi_u[c, reach]])
+        j = np.arange(c + 1)
+        T = self.uprefix[c - j] + (self.uprefix[self.N] - self.uprefix[self.N - j])
+        return T[self.path[c]]
 
     def intervals(self, c):
         """Merged [low, high] intervals of attainable totals at count c (for the certificate)."""
@@ -325,12 +352,14 @@ def _walk(p, msk, target_total, direction):
     return msk, passing
 
 
-def _exchange(groups, masks, counts, k, F):
+def _exchange(groups, masks, counts, k, F, separate=False):
     """Final exchange rule on an allocation given as one boolean mask per group.
-    Returns (masks, disparity, utility, improved)."""
+    Returns (masks, disparity, utility, improved). separate: the floor F is on the
+    groups' utility arrays (u) rather than on the score the walk moves along."""
     tot = [float(g.p[m].sum()) for g, m in zip(groups, masks)]
+    util = [float(g.u[m].sum()) for g, m in zip(groups, masks)]
     means = [tot[g] / counts[g] for g in (0, 1)]
-    best = (abs(means[0] - means[1]), -(tot[0] + tot[1]), masks)
+    best = (abs(means[0] - means[1]), -(util[0] + util[1]), masks)
     hi_g, lo_g = (0, 1) if means[0] >= means[1] else (1, 0)
     v = means[hi_g]
     G, B = groups[hi_g], groups[lo_g]
@@ -345,7 +374,7 @@ def _exchange(groups, masks, counts, k, F):
     else:                                                          # lower group to its top list, higher one down to A/t
         mB = np.zeros(B.N, bool); mB[B.N - cB:] = True
         q = B.top_total(cB) / cB
-        A = max(G.bottom_total(t), t * q, F - cB * q)
+        A = max(G.bottom_total(t), t * q) if separate else max(G.bottom_total(t), t * q, F - cB * q)
         stop, passing = _walk(G.p, masks[hi_g], A, -1)
         for mG in (stop, passing):
             if mG is not None:
@@ -355,9 +384,10 @@ def _exchange(groups, masks, counts, k, F):
         new = [None, None]
         new[hi_g], new[lo_g] = mG, mB
         tg, tb = float(G.p[mG].sum()), float(B.p[mB].sum())
-        if tg + tb < F - _TOL or mG.sum() != t or mB.sum() != cB:
+        ug, ub = float(G.u[mG].sum()), float(B.u[mB].sum())
+        if ug + ub < F - _TOL or mG.sum() != t or mB.sum() != cB:
             continue
-        d, u = abs(tg / t - tb / cB), tg + tb
+        d, u = abs(tg / t - tb / cB), ug + ub
         if d < best[0] - 1e-12 or (abs(d - best[0]) <= 1e-12 and u > -best[1] + 1e-12):
             best = (d, -u, new)
             improved = True
@@ -373,10 +403,35 @@ def split_penalty(a, b, n0, n1, bounds, M=1.0, w=0.0):
     return B + w * sqrt(1.0 / a + 1.0 / b), B
 
 
+def _partners_separate(x, xu, ys, yus, pos, F, window=64):
+    """Candidate partner positions (into ys, sorted by need total) for each endpoint x when
+    the floor is on the utility: the feasible positions within `window` of the equal-means
+    position, plus the feasible lists of largest and smallest need total. Returns
+    (cand_pos, valid) of shape (C, len(x))."""
+    E1 = len(ys)
+    offs = np.arange(-window, window)
+    cp = pos[:, None] + offs[None, :]
+    ok = (cp >= 0) & (cp < E1)
+    cpc = np.clip(cp, 0, E1 - 1)
+    feas = ok & (xu[:, None] + yus[cpc] >= F - _TOL)
+    su = np.sort(yus)
+    cnt = E1 - np.searchsorted(su, F - xu - _TOL, side="left")       # feasible partners per x
+    ou = np.argsort(-yus, kind="stable")
+    pmax, pmin = np.maximum.accumulate(ou), np.minimum.accumulate(ou)
+    has = cnt >= 1
+    ext_hi = np.where(has, pmax[np.maximum(cnt, 1) - 1], 0)
+    ext_lo = np.where(has, pmin[np.maximum(cnt, 1) - 1], 0)
+    cand = np.concatenate([cpc, ext_hi[:, None], ext_lo[:, None]], axis=1).T
+    valid = np.concatenate([feas, has[:, None], has[:, None]], axis=1).T
+    return cand, valid
+
+
 def solve_interval(groups, probabilities, needs, k, utility_requirement, *, minima=(1, 1),
                    resolution=None, exchange=True, certificate=True, penalties=None, candidates="lp"):
     """Algorithm 2 (interval rounding) with the final exchange rule.
-    groups: two index lists; needs must equal probabilities (binary need, mu = p).
+    groups: two index lists. When needs equal probabilities (binary need, mu = p) this is
+    Algorithm 2 of the note with its guarantee; otherwise the tables are built on the need
+    and the floor is checked on the probability (see the module docstring).
     Returns (sorted selected indices or None if infeasible, info) with the disparity,
     utility, split (count for group 0), resolution m, the bound of Theorem 5, the LP
     certificate (a lower bound on the integral optimum), the per-split table and timings.
@@ -387,10 +442,9 @@ def solve_interval(groups, probabilities, needs, k, utility_requirement, *, mini
     candidates: "lp" (default: per split, only the endpoints bracketing the highest-utility
     optimum of the split LP, the note's Round lines 4-6), "endpoints" (the endpoint pairs
     nearest to equal means) or "both" (the better of the two per split)."""
-    p = np.asarray(probabilities, dtype=np.float64)
-    mu = np.asarray(needs, dtype=np.float64)
-    if not np.allclose(p, mu, atol=1e-9):
-        raise ValueError("interval rounding assumes the need equals the qualification probability (mu = p)")
+    util = np.asarray(probabilities, dtype=np.float64)
+    p = np.asarray(needs, dtype=np.float64)                        # the score: the need
+    separate = not np.allclose(util, p, atol=1e-9)
     g0, g1 = (np.asarray(g, dtype=np.int64) for g in groups)
     n0, n1 = len(g0), len(g1)
     l0, l1 = minima
@@ -402,7 +456,8 @@ def solve_interval(groups, probabilities, needs, k, utility_requirement, *, mini
     bound = (R + min(R, max(r - float(p.min()), 0.0))) / (2 * m)
     a_min, a_max = max(l0, k - n1), min(n0, k - l1)
     info = {"m": m, "R": R, "bound": bound, "splits": 0, "candidates": 0, "states": 0,
-            "certificate": np.inf, "exchange_improved": False, "table": [], "penalised": [], "lp_candidate_won": 0}
+            "certificate": np.inf, "exchange_improved": False, "table": [], "penalised": [], "lp_candidate_won": 0,
+            "separate": separate}
     penalties = list(penalties or [])
     if a_min > a_max:
         return None, {**info, "disparity": np.inf, "utility": 0.0, "split": None, "seconds": perf_counter() - started}
@@ -410,13 +465,13 @@ def solve_interval(groups, probabilities, needs, k, utility_requirement, *, mini
     if R <= 0.0:                                                   # every list has the same disparity: best utility
         best = None
         for a in range(a_min, a_max + 1):
-            u = np.sort(p[g0])[::-1][:a].sum() + np.sort(p[g1])[::-1][:k - a].sum()
+            u = np.sort(util[g0])[::-1][:a].sum() + np.sort(util[g1])[::-1][:k - a].sum()
             if u >= F - _TOL and (best is None or u > best[0]):
                 best = (u, a)
         if best is None:
             return None, {**info, "disparity": np.inf, "utility": 0.0, "split": None, "seconds": perf_counter() - started}
         u, a = best
-        sel = np.concatenate([g0[np.argsort(-p[g0], kind="stable")[:a]], g1[np.argsort(-p[g1], kind="stable")[:k - a]]])
+        sel = np.concatenate([g0[np.argsort(-util[g0], kind="stable")[:a]], g1[np.argsort(-util[g1], kind="stable")[:k - a]]])
         sel = sorted(int(i) for i in sel)
         d = abs(p[g0].mean() - p[g1].mean()) if n0 and n1 else 0.0
         return sel, {**info, "disparity": d, "utility": float(u), "split": a, "certificate": d,
@@ -425,7 +480,7 @@ def solve_interval(groups, probabilities, needs, k, utility_requirement, *, mini
     M = 2 * m * k
     j = np.arange(M + 1, dtype=np.float64)
     z = k * R * (j / M + j * (j - 1) / (2 * M * M))
-    G = [_Group(g0, p[g0], k, m, R, z, a_max), _Group(g1, p[g1], k, m, R, z, k - a_min)]
+    G = [_Group(g0, p[g0], k, m, R, z, a_max, util[g0]), _Group(g1, p[g1], k, m, R, z, k - a_min, util[g1])]
     t_build = perf_counter() - started
     info["states"] = G[0].n_states + G[1].n_states
 
@@ -436,39 +491,46 @@ def solve_interval(groups, probabilities, needs, k, utility_requirement, *, mini
         b = k - a
         x, hx = G[0].endpoints(a)
         y, hy = G[1].endpoints(b)
-        if x.max() + y.max() < F - _TOL:
+        xu, yu = (G[0].endpoint_utils(a), G[1].endpoint_utils(b)) if separate else (x, y)
+        if xu.max() + yu.max() < F - _TOL:
             continue
         info["splits"] += 1
         order = np.argsort(y, kind="stable")
-        ys = y[order]
-        start = np.searchsorted(ys, F - x - _TOL)                  # first feasible partner for each x
+        ys, yus = y[order], yu[order]
         pos = np.searchsorted(ys, b * x / a)                       # nearest to equal means
-        cand_pos = np.stack([np.maximum(pos - 1, start), np.maximum(pos, start)])
-        valid = cand_pos < len(ys)
-        cand_pos = np.minimum(cand_pos, len(ys) - 1)
+        if separate:
+            cand_pos, valid = _partners_separate(x, xu, ys, yus, pos, F)
+        else:
+            start = np.searchsorted(ys, F - x - _TOL)              # first feasible partner for each x
+            cand_pos = np.stack([np.maximum(pos - 1, start), np.maximum(pos, start)])
+            valid = cand_pos < len(ys)
+            cand_pos = np.minimum(cand_pos, len(ys) - 1)
         gap = np.abs(x[None, :] / a - ys[cand_pos] / b)
-        util = x[None, :] + ys[cand_pos]
+        utl = xu[None, :] + yus[cand_pos]
         gap = np.where(valid, gap, np.inf)
         n_cand += int(valid.sum())
         if not np.isfinite(gap).any():
             continue
-        flat = np.lexsort((-util.ravel(), np.round(gap.ravel(), 12)))[0]
+        flat = np.lexsort((-utl.ravel(), np.round(gap.ravel(), 12)))[0]
         row, col = divmod(int(flat), len(x))
         if not valid[row, col]:
             continue
-        d, u = float(gap[row, col]), float(util[row, col])
+        d, u = float(gap[row, col]), float(utl[row, col])
         masks = [G[0].mask(hx[col]), G[1].mask(hy[order[cand_pos[row, col]]])]
-        if candidates == "lp":
+        if candidates == "lp" and not separate:
             d, u, masks = np.inf, 0.0, None
         elif exchange:
-            masks, d, u, imp = _exchange(G, masks, (a, b), k, F)
+            masks, d, u, imp = _exchange(G, masks, (a, b), k, F, separate)
             info["exchange_improved"] = info["exchange_improved"] or imp
         # the LP of this split over the merged intervals: its value L_c (a lower bound) and the
-        # highest-utility optimum, bracketed by real endpoints (the note's Round, lines 4-6)
-        l0i, h0i = G[0].intervals(a)
-        l1i, h1i = G[1].intervals(b)
-        Lc, target = _lp_target(l0i, h0i, a, l1i, h1i, b, F,
-                                _rect_lp(l0i[:, None], h0i[:, None], a, l1i[None, :], h1i[None, :], b, F))
+        # highest-utility optimum, bracketed by real endpoints (the note's Round, lines 4-6);
+        # needs the floor in score units, so only when the need is the probability
+        Lc, target = np.nan, None
+        if not separate:
+            l0i, h0i = G[0].intervals(a)
+            l1i, h1i = G[1].intervals(b)
+            Lc, target = _lp_target(l0i, h0i, a, l1i, h1i, b, F,
+                                    _rect_lp(l0i[:, None], h0i[:, None], a, l1i[None, :], h1i[None, :], b, F))
         if target is not None and candidates != "endpoints":
             xs, ys = target
             alt = None
@@ -495,7 +557,7 @@ def solve_interval(groups, probabilities, needs, k, utility_requirement, *, mini
             best = (d, -u, a, masks)
     info["candidates"] = n_cand
     info["table"] = [{"split": a, "disparity": d, "utility": u, "lower": Lc} for a, d, u, Lc, _ in table]
-    info["certificate"] = min((t[3] for t in table), default=np.inf)
+    info["certificate"] = np.nan if separate else min((t[3] for t in table), default=np.inf)
     t_search = perf_counter() - started - t_build
 
     def lists(masks):

@@ -108,10 +108,39 @@ class IntervalTests(unittest.TestCase):
         self.assertEqual(len(sel), 4)
         self.assertAlmostEqual(info["disparity"], 0.0)
 
-    def test_rejects_separate_needs(self):
-        p = np.array([0.2, 0.4, 0.6, 0.8])
-        with self.assertRaises(ValueError):
-            solve_interval([[0, 1], [2, 3]], p, p * 2, 2, 1.0)
+    def test_separate_needs_feasible_and_above_optimum(self):
+        # needs in [0, 2] with their own qualification probability: tables on the need, floor on p;
+        # the answer must meet the floor, have k people, report its own numbers, and lie at or above
+        # the brute-force optimum. Also: the penalised pick (M = 2) meets the floor too.
+        rng = np.random.default_rng(11)
+        for trial in range(6):
+            n, k = 12, 4
+            groups, prob = random_binary_cohort(rng, n)
+            mu = 2.0 * prob + 0.1 * rng.standard_normal(n)
+            prob = np.clip(prob + 0.1 * rng.standard_normal(n), 0.01, 0.99)
+            floor, _ = floor_and_topk(prob, k, 0.1)
+            sel, info = solve_interval(groups, prob, mu, k, floor, penalties=[{"name": "v", "b": (0.3, 0.2), "M": 2.0, "w": 1.0}])
+            with self.subTest(trial=trial):
+                self.assertTrue(info["separate"])
+                self.assertEqual(len(sel), k)
+                d, u = evaluate(sel, groups, prob, mu)
+                self.assertGreaterEqual(u, floor - 1e-9)
+                self.assertAlmostEqual(d, info["disparity"], places=9)
+                self.assertAlmostEqual(u, info["utility"], places=9)
+                self.assertTrue(np.isnan(info["certificate"]))
+                opt_d, _ = brute_force(groups, prob, mu, k, floor)
+                self.assertGreaterEqual(d, opt_d - 1e-9)
+                pen = info["penalised"][0]
+                self.assertGreaterEqual(evaluate(pen["selected"], groups, prob, mu)[1], floor - 1e-9)
+
+    def test_same_needs_unchanged_by_separate_mode(self):
+        # when needs equal probabilities the separate-mode code path is off and info says so
+        rng = np.random.default_rng(12)
+        groups, p = random_binary_cohort(rng, 40)
+        floor, _ = floor_and_topk(p, 6, 0.1)
+        _, info = solve_interval(groups, p, p, 6, floor)
+        self.assertFalse(info["separate"])
+        self.assertTrue(np.isfinite(info["certificate"]))
 
     def test_medium_instance_against_approx(self):
         rng = np.random.default_rng(5)

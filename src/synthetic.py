@@ -20,6 +20,14 @@ have more needy people than the resource reaches (everyone selected has need
 1), so the informative binary settings have rate near k/n or label noise.
   count        integer 0..bound, h ~ Binomial(bound, sigmoid(x_0 + x_1 + shift_g)),
                mu = bound * sigmoid(...) is fractional (the DP needs rounding)
+  group_logit  binary, like logit but each group has its own sigmoid:
+               P(h = 1 | x, g) = sigmoid(a_g + scales[g] * (x_0 + x_1) / sqrt 2) with a_g
+               set so group g has positive rate rates[g] (same features for both
+               groups, group-specific labelling function)
+  group_count  integer 0..bound from the same group-specific sigmoid: h ~ Binomial(bound,
+               prob_g(x)), mu = bound * prob_g(x), p = P(h >= 1) = 1 - (1 - prob_g)^bound;
+               with bound 2 the realised need is 0, 1 or 2 with probabilities
+               (1-prob)^2, 2 prob (1-prob), prob^2
 
 Noise knobs (Kshitij, 8 Dec): `feature_noise` adds N(0, sigma^2) measurement
 error to every feature the MODEL sees (training and evaluation; the true need
@@ -62,7 +70,8 @@ from scipy.stats import norm
 from sklearn.linear_model import LogisticRegression, SGDClassifier
 from sklearn.metrics import log_loss
 
-RULES = ("feature", "linear", "coin", "group_shift", "noisy", "logit", "count")
+RULES = ("feature", "linear", "coin", "group_shift", "noisy", "logit", "count", "group_logit", "group_count")
+COUNT_RULES = ("count", "group_count")   # integer need 0..bound, multinomial models
 MODEL_METHODS = ("bootstrap", "perturb", "sgd", "subsets")
 RASHOMON_EPS = 0.01   # validation log-loss slack of the paper
 
@@ -73,9 +82,10 @@ class Setting:
     d: int = 2
     q: float = 0.5                 # P(group = 1)
     rate: float = 0.5              # feature / linear / noisy / coin: positive rate
-    rates: tuple = (0.3, 0.7)      # group_shift: positive rate per group
+    rates: tuple = (0.3, 0.7)      # group_shift / group_logit / group_count: positive rate per group
     eta: float = 0.0               # noisy: label flip probability
     scale: float = 1.0             # logit: slope on the standardised index
+    scales: tuple = (1.0, 1.0)     # group_logit / group_count: slope per group
     bound: int = 5                 # count: maximum need
     shift: tuple = (0.0, 0.0)      # count: added to the linear index per group
     include_group: bool = False    # give the model the group as a feature
@@ -96,6 +106,10 @@ class Setting:
             parts.append(f"scale-{self.scale:g}")
         if self.rule == "count":
             parts.append(f"bound-{self.bound}_shift-{self.shift[0]:g}-{self.shift[1]:g}")
+        if self.rule in ("group_logit", "group_count"):
+            parts.append(f"rates-{self.rates[0]:g}-{self.rates[1]:g}_scales-{self.scales[0]:g}-{self.scales[1]:g}")
+        if self.rule == "group_count":
+            parts.append(f"bound-{self.bound}")
         if self.include_group:
             parts.append("withgroup")
         if self.feature_noise:
@@ -145,6 +159,11 @@ def generate(setting, n, rng):
     elif r == "logit":
         a = logit_intercept(setting.rate, setting.scale)
         mu = _sigmoid(a + setting.scale * (x[:, 0] + x[:, 1]) / np.sqrt(2.0))
+    elif r in ("group_logit", "group_count"):   # same features, group-specific sigmoid
+        a = np.array([logit_intercept(setting.rates[g], setting.scales[g]) for g in (0, 1)])
+        sc = np.asarray(setting.scales, float)
+        prob = _sigmoid(a[group] + sc[group] * (x[:, 0] + x[:, 1]) / np.sqrt(2.0))
+        mu = prob if r == "group_logit" else setting.bound * prob
     else:  # count
         prob = _sigmoid(x[:, 0] + x[:, 1] + np.asarray(setting.shift, float)[group])
         mu = setting.bound * prob
@@ -152,7 +171,7 @@ def generate(setting, n, rng):
         g1 = np.flatnonzero(group == 1)
         order = g1[np.lexsort((rng.random(len(g1)), -mu[g1]))]
         mu[order[setting.cap:]] = 0.0
-    if r == "count":
+    if r in COUNT_RULES:
         h = rng.binomial(setting.bound, mu / setting.bound)
         p_true = 1 - (1 - mu / setting.bound) ** setting.bound
     else:
@@ -203,7 +222,7 @@ def noisy_labels(y, setting, rng):
         return y
     y = y.copy()
     hit = rng.random(len(y)) < setting.label_noise
-    if setting.rule == "count":
+    if setting.rule in COUNT_RULES:
         y[hit] = rng.integers(0, setting.bound + 1, hit.sum())
     else:
         y[hit] = 1 - y[hit]
@@ -211,7 +230,7 @@ def noisy_labels(y, setting, rng):
 
 
 def _levels(setting):
-    return np.arange(setting.bound + 1) if setting.rule == "count" else np.array([0, 1])
+    return np.arange(setting.bound + 1) if setting.rule in COUNT_RULES else np.array([0, 1])
 
 
 class SubsetModel:

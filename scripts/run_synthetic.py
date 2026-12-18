@@ -54,7 +54,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from src.synthetic import MODEL_METHODS, RULES, Setting, fit_models, generate, generate_pool, observe, predict_needs  # noqa: E402
+from src.synthetic import COUNT_RULES, MODEL_METHODS, RULES, Setting, fit_models, generate, generate_pool, observe, predict_needs  # noqa: E402
 from src.allocations_binary import binary_zero_tolerance  # noqa: E402
 from src.allocations_approx import solve_approx  # noqa: E402
 from src.allocations_milp import solve_milp  # noqa: E402
@@ -179,12 +179,12 @@ def solve_cohort(cohort_id, cohort, P, MU, k, eval_models, lp_solver, qualified=
         t0 = time.perf_counter()
         res, fb = approximate(ids, group, mu_given, p, k, lp_solver, eps)
         ap_row = record("Approx", model, res, mu_given, p, time.perf_counter() - t0, {**extra, "fallback_impl": fb})
-        if interval is not None and np.allclose(mu_given, p, atol=1e-9):   # interval rounding needs mu = p
+        if interval is not None:   # mu = p for binary need; otherwise tables on mu, floor on p (17 Dec)
             groups_idx = [np.flatnonzero(group == g).tolist() for g in (0, 1)]
             top = np.argsort(-p, kind="stable")[:k]
             floor = float(p[top].sum() - k * eps)
             penalties = learned_penalties(learned, model, group, mu_given, mu_true)
-            sel, info = solve_interval(groups_idx, p, p, k, floor, resolution=interval, penalties=penalties, candidates="lp")
+            sel, info = solve_interval(groups_idx, p, mu_given, k, floor, resolution=interval, penalties=penalties, candidates="lp")
             res = DPResult("infeasible", None, "no feasible split", floor) if sel is None else \
                 DPResult("feasible", tuple(sel), "", floor, info["utility"], info["disparity"])
             record("Interval", model, res, mu_given, p, info["seconds"],
@@ -200,7 +200,7 @@ def solve_cohort(cohort_id, cohort, P, MU, k, eval_models, lp_solver, qualified=
                         "pen_P": out["penalty"], "pen_B": out["B"], "pen_lower": out["lower"],
                         "pen_P_plain": out.get("penalty_at_plain", np.nan), "pen_B_plain": out.get("B_at_plain", np.nan)})
             if learned is not None and model > 0:   # the endpoint search as well: lowest predicted disparity, any utility
-                sel, info = solve_interval(groups_idx, p, p, k, floor, resolution=interval, candidates="both")
+                sel, info = solve_interval(groups_idx, p, mu_given, k, floor, resolution=interval, candidates="both")
                 res = DPResult("infeasible", None, "no feasible split", floor) if sel is None else \
                     DPResult("feasible", tuple(sel), "", floor, info["utility"], info["disparity"])
                 record("Interval-end", model, res, mu_given, p, info["seconds"],
@@ -404,6 +404,7 @@ def main():
     ap.add_argument("--rates", type=float, nargs=2, default=(0.3, 0.7))
     ap.add_argument("--eta", type=float, default=0.0)
     ap.add_argument("--scale", type=float, default=1.0, help="logit: signal strength")
+    ap.add_argument("--scales", type=float, nargs=2, default=(1.0, 1.0), help="group_logit / group_count: slope per group")
     ap.add_argument("--bound", type=int, default=5)
     ap.add_argument("--shift", type=float, nargs=2, default=(0.0, 0.0))
     ap.add_argument("--include-group", action="store_true")
@@ -439,7 +440,7 @@ def main():
     args = ap.parse_args()
 
     setting = Setting(rule=args.rule, d=args.d, q=args.q, rate=args.rate, rates=tuple(args.rates), eta=args.eta, scale=args.scale,
-                      bound=args.bound, shift=tuple(args.shift), include_group=args.include_group,
+                      scales=tuple(args.scales), bound=args.bound, shift=tuple(args.shift), include_group=args.include_group,
                       feature_noise=args.feature_noise, label_noise=args.label_noise, model_method=args.model_method, cap=args.cap)
     k = (25 if args.k is None else args.k) if args.k_frac is None else max(2, int(round(args.k_frac * args.n)))
     expected = args.needs == "expected"
@@ -465,7 +466,7 @@ def main():
         P, MU = predict_needs(models, levels, pool, setting)
         eval_models = args.eval_models
         pool_rmse = float(np.sqrt(np.mean((MU - pool["expected_need"].to_numpy())**2)))
-        M_need = float(setting.bound) if setting.rule == "count" else 1.0
+        M_need = float(setting.bound) if setting.rule in COUNT_RULES else 1.0
         learned = {"M": M_need, "w": M_need * np.sqrt(np.log(4.0 / args.outcome_eta) / 2.0), "delta": args.delta,
                    "val_rmse": None, "val_counts": None,
                    "time_limit": (args.milp_time_limit or None) if args.milp_time_limit is not None else 1.0,
@@ -480,12 +481,12 @@ def main():
         print(f"[start] {setting.tag()} needs={args.needs} n={args.n} k={k} cohorts={args.cohorts} models={len(models)} "
               f"train={args.train} pool RMSE(mu) {pool_rmse:.3f}, need rate {pool['true_need'].mean():.2f} in {time.time()-start:.0f}s", flush=True)
 
-    binary = setting.rule in BINARY_RULES if expected else setting.rule != "count"
+    binary = setting.rule in BINARY_RULES if expected else setting.rule not in COUNT_RULES
     jobs = []
     for c in range(args.cohorts):
         rows = slice(c * args.n, (c + 1) * args.n)
         jobs.append(delayed(solve_cohort)(c, pool.iloc[rows].reset_index(drop=True), P[:, rows], MU[:, rows],
-                                          k, eval_models, args.lp_solver, binary=binary, scaled=setting.rule == "count",
+                                          k, eval_models, args.lp_solver, binary=binary, scaled=setting.rule in COUNT_RULES,
                                           score_on=args.needs, milp=milp, dp_max_k=args.dp_max_k, eps=args.eps, interval=interval,
                                           learned=None if expected else learned))
     with parallel_config(backend="loky", inner_max_num_threads=1):
