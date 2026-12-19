@@ -43,6 +43,7 @@ as the top-k helper.
 """
 
 import argparse
+import dataclasses
 import sys
 import time
 from pathlib import Path
@@ -54,7 +55,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from src.synthetic import COUNT_RULES, MODEL_METHODS, RULES, Setting, fit_models, generate, generate_pool, observe, predict_needs  # noqa: E402
+from src.synthetic import CONTINUOUS_RULES, COUNT_RULES, MODEL_METHODS, RULES, Setting, fit_models, generate, generate_pool, observe, predict_needs  # noqa: E402
 from src.allocations_binary import binary_zero_tolerance  # noqa: E402
 from src.allocations_approx import solve_approx  # noqa: E402
 from src.allocations_milp import solve_milp  # noqa: E402
@@ -79,6 +80,14 @@ def approximate(ids, group, needs, p, k, lp_solver, eps=EPS):
             return DPResult("infeasible", None, "fallback", floor), True
         return DPResult("feasible", tuple(sel), "fallback", floor, info["utility"], info["disparity"]), True
 
+
+
+def _rescale(result, c):
+    """Undo the utility scaling used to call the [0, 1]-only allocators on a continuous need."""
+    if c == 1.0:
+        return result
+    return dataclasses.replace(result, utility_requirement=result.utility_requirement * c,
+                               utility=None if result.utility is None else result.utility * c)
 
 
 def _row(common, name, model, result, group, score, h, mu_true, mu_given, p):
@@ -120,7 +129,7 @@ BINARY_RULES = ("feature", "linear", "group_shift")   # rules whose expected nee
 
 
 def solve_cohort(cohort_id, cohort, P, MU, k, eval_models, lp_solver, qualified=None, binary=False, scaled=False,
-                 *, score_on="realised", milp=None, dp_max_k=None, eps=EPS, interval=None, learned=None):
+                 *, score_on="realised", milp=None, dp_max_k=None, eps=EPS, interval=None, learned=None, continuous=False):
     """cohort: DataFrame; P, MU: (M, n) predictions for its rows; qualified: bool mask
     for the multiplicity metrics (default: realised need >= 1).
     score_on: "realised" scores absolute_disparity on h (the default), "expected" on
@@ -134,10 +143,13 @@ def solve_cohort(cohort_id, cohort, P, MU, k, eval_models, lp_solver, qualified=
     each model against the realised need on a fresh validation set per group,
     "val_counts": (2,), "time_limit", "solver"}. Adds the two oracles under the
     PREDICTED utility floor (Hindsight on h, CondMean on mu) and the penalised
-    interval rule (Algorithm 2) with three error-bound sources."""
+    interval rule (Algorithm 2) with three error-bound sources.
+    continuous: real-valued need equal to the utility (the shift rule): no DP, no binary
+    allocator, no hindsight oracle; the [0, 1]-only top-k and approximation are called on
+    the utility divided by its maximum (the floor is scale-free) and the utility rescaled."""
     ids = cohort["person_id"].to_numpy()
     group = cohort["group"].to_numpy()
-    h = cohort["true_need"].to_numpy(int)
+    h = cohort["true_need"].to_numpy(float if continuous else int)
     mu_true = cohort["expected_need"].to_numpy(float)
     p_true = cohort["p_true"].to_numpy(float)
     score = h if score_on == "realised" else mu_true
@@ -168,8 +180,10 @@ def solve_cohort(cohort_id, cohort, P, MU, k, eval_models, lp_solver, qualified=
 
     def run(model, p, mu_given, needs_int, extra, truth=False):
         """needs_int None: no DP row (non-integer need, or k above dp_max_k)."""
+        c = float(max(p.max(), 1e-12)) if continuous else 1.0   # scale the utility into [0, 1] for the kk allocators
+        ps, es = (p / c, eps / c) if continuous else (p, eps)
         t0 = time.perf_counter()
-        opt = kk_top_k(ids, group, mu_given if needs_int is None else needs_int, p, k=k, epsilon=eps)
+        opt = _rescale(kk_top_k(ids, group, mu_given if needs_int is None else needs_int, ps, k=k, epsilon=es), c)
         record("OPT", model, opt, mu_given, p, time.perf_counter() - t0, extra)
         dp_row = None
         if needs_int is not None:
@@ -177,8 +191,8 @@ def solve_cohort(cohort_id, cohort, P, MU, k, eval_models, lp_solver, qualified=
             res = kk_dp(ids, group, needs_int, p, k=k, epsilon=eps)
             dp_row = record("DP", model, res, mu_given, p, time.perf_counter() - t0, extra)
         t0 = time.perf_counter()
-        res, fb = approximate(ids, group, mu_given, p, k, lp_solver, eps)
-        ap_row = record("Approx", model, res, mu_given, p, time.perf_counter() - t0, {**extra, "fallback_impl": fb})
+        res, fb = approximate(ids, group, mu_given, ps, k, lp_solver, es)
+        ap_row = record("Approx", model, _rescale(res, c), mu_given, p, time.perf_counter() - t0, {**extra, "fallback_impl": fb})
         if interval is not None:   # mu = p for binary need; otherwise tables on mu, floor on p (17 Dec)
             groups_idx = [np.flatnonzero(group == g).tolist() for g in (0, 1)]
             top = np.argsort(-p, kind="stable")[:k]
@@ -206,9 +220,10 @@ def solve_cohort(cohort_id, cohort, P, MU, k, eval_models, lp_solver, qualified=
                 record("Interval-end", model, res, mu_given, p, info["seconds"],
                        {**extra, "interval_m": info["m"], "interval_bound": info["bound"], "interval_certificate": info["certificate"]})
         if learned is not None and model > 0:   # the note's two oracles, both under the PREDICTED utility floor
-            t0 = time.perf_counter()
-            res = kk_dp(ids, group, needs_h, p, k=k, epsilon=eps)
-            record("Hindsight", model, res, mu_given, p, time.perf_counter() - t0, extra)
+            if not continuous:   # hindsight needs an integer realised need; with a continuous need it equals CondMean anyway
+                t0 = time.perf_counter()
+                res = kk_dp(ids, group, needs_h, p, k=k, epsilon=eps)
+                record("Hindsight", model, res, mu_given, p, time.perf_counter() - t0, extra)
             t0 = time.perf_counter()
             if np.allclose(mu_true, np.rint(mu_true)):
                 res = kk_dp(ids, group, np.rint(mu_true).astype(int), p, k=k, epsilon=eps)
@@ -247,25 +262,27 @@ def solve_cohort(cohort_id, cohort, P, MU, k, eval_models, lp_solver, qualified=
 
     needs_h = h
     rmse_h = float(np.sqrt(np.mean((mu_true - h) ** 2)))
-    if score_on == "realised":
+    if continuous:   # the truth row on the need itself; no integer grid, no like-for-like rows
+        run(0, p_true, mu_true, None, {"rmse_expected": 0.0, "rmse_realised": rmse_h})
+    elif score_on == "realised":
         run(0, p_true, mu_true, h, {"rmse_expected": 0.0, "rmse_realised": rmse_h}, truth=True)
     else:   # the expected need is the need: the DP only when it is integer-valued
         integer = bool(np.allclose(mu_true, np.rint(mu_true)))
         run(0, p_true, mu_true, np.rint(mu_true).astype(int) if integer and dp_ok else None,
             {"rmse_expected": 0.0, "rmse_realised": rmse_h})
-    dp_sets, ap_sets = [], []
     for j in range(min(eval_models, len(P))):
         mu_j = MU[j]
-        dp_row, ap_row = run(j + 1, P[j], mu_j, np.rint(mu_j).astype(int) if dp_ok else None,
-                             {"rmse_expected": float(np.sqrt(np.mean((mu_j - mu_true) ** 2))),
-                              "rmse_realised": float(np.sqrt(np.mean((mu_j - h) ** 2)))})
-        if dp_row is not None and dp_row["selected"] is not None:
-            dp_sets.append(dp_row["selected"])
-        if ap_row["selected"] is not None:
-            ap_sets.append(ap_row["selected"])
+        run(j + 1, P[j], mu_j, np.rint(mu_j).astype(int) if dp_ok and not continuous else None,
+            {"rmse_expected": float(np.sqrt(np.mean((mu_j - mu_true) ** 2))),
+             "rmse_realised": float(np.sqrt(np.mean((mu_j - h) ** 2)))})
+    # multiplicity across the model allocations, per algorithm (DP and Approx as before, now every rule and OPT)
+    sets = {name: [] for name in ("DP", "Approx")}
+    for r in rows:
+        if r["model"] > 0 and r["selected"] is not None:
+            sets.setdefault(r["algorithm"], []).append(r["selected"])
     multiplicity = []
-    for name, sets in (("DP", dp_sets), ("Approx", ap_sets)):
-        m = cohort_metrics(sets, list(range(n)), (h >= 1) if qualified is None else np.asarray(qualified, bool))
+    for name, s in sets.items():
+        m = cohort_metrics(s, list(range(n)), (h >= 1) if qualified is None else np.asarray(qualified, bool))
         multiplicity.append({**common, "algorithm": name, **m})
     return rows, multiplicity
 
@@ -412,6 +429,11 @@ def main():
     ap.add_argument("--label-noise", type=float, default=0.0, help="share of training labels flipped / resampled")
     ap.add_argument("--model-method", default="bootstrap", choices=MODEL_METHODS)
     ap.add_argument("--cap", type=int, default=0, help="at most this many group-1 people have need (0 = no cap)")
+    ap.add_argument("--need-means", type=float, nargs=2, default=(2.0, 2.0), help="shift: mean need per group")
+    ap.add_argument("--need-sds", type=float, nargs=2, default=(0.5, 0.5), help="shift: sd of the need per group")
+    ap.add_argument("--quad", type=float, default=0.0, help="shift: quadratic term of the need function (0 = linear)")
+    ap.add_argument("--outcome-sd", type=float, default=0.0, help="shift: sd of the noise on the realised need (0 = observed exactly)")
+    ap.add_argument("--model-degree", type=int, default=1, help="shift: polynomial degree of the regression model")
     ap.add_argument("--needs", default="realised", choices=["realised", "expected"],
                     help="expected: the generated expected need is the need, no models, scored on mu")
     ap.add_argument("--n", type=int, default=250)
@@ -428,20 +450,27 @@ def main():
                     help="also run the MILP, with this many seconds per split (0 = no limit); omit to skip the MILP")
     ap.add_argument("--milp-solver", default="gurobi", choices=["gurobi", "highs"])
     ap.add_argument("--dp-max-k", type=int, default=250, help="skip the DP when k exceeds this")
-    ap.add_argument("--eps", type=float, default=EPS, help="utility tolerance: floor = top-k sum - k * eps")
+    ap.add_argument("--eps", type=float, default=None,
+                    help="utility tolerance: floor = top-k sum - k * eps (default 0.1; shift rule: 0.1 x the range of the training need)")
     ap.add_argument("--interval", default="auto",
                     help="interval rounding resolution m: auto (min(k, 32)), k, sqrt, an integer, or off")
     ap.add_argument("--val", type=int, default=1000, help="fresh labelled validation set for the error bound (0 = none)")
     ap.add_argument("--delta", type=float, default=0.025, help="failure probability of the validation error bound")
     ap.add_argument("--outcome-eta", type=float, default=0.025, help="outcome-noise failure probability: w_eta = M sqrt(log(4/eta)/2)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--calibrate-group", nargs="?", const="mean", default=None, choices=["mean", "linear"],
+                    help="shift rule: recalibrate each model's predictions per group on the validation set before allocating: "
+                         "mean = subtract the group's mean error; linear = regress the true need on the prediction within the group")
     ap.add_argument("--n-jobs", type=int, default=-1)
     ap.add_argument("--out-dir", default="data/results/synthetic")
     args = ap.parse_args()
 
     setting = Setting(rule=args.rule, d=args.d, q=args.q, rate=args.rate, rates=tuple(args.rates), eta=args.eta, scale=args.scale,
                       scales=tuple(args.scales), bound=args.bound, shift=tuple(args.shift), include_group=args.include_group,
-                      feature_noise=args.feature_noise, label_noise=args.label_noise, model_method=args.model_method, cap=args.cap)
+                      feature_noise=args.feature_noise, label_noise=args.label_noise, model_method=args.model_method, cap=args.cap,
+                      need_means=tuple(args.need_means), need_sds=tuple(args.need_sds), quad=args.quad, outcome_sd=args.outcome_sd,
+                      model_degree=args.model_degree)
+    continuous = setting.rule in CONTINUOUS_RULES
     k = (25 if args.k is None else args.k) if args.k_frac is None else max(2, int(round(args.k_frac * args.n)))
     expected = args.needs == "expected"
     milp = None if args.milp_time_limit is None else {"time_limit": args.milp_time_limit or None, "solver": args.milp_solver}
@@ -454,6 +483,7 @@ def main():
         P = MU = np.empty((0, len(pool)))
         eval_models = 0
         learned = None
+        need_range = float(np.ptp(pool["true_need"].to_numpy(float)))
         print(f"[start] {setting.tag()} needs={args.needs} n={args.n} k={k} cohorts={args.cohorts} "
               f"mean expected need {pool['expected_need'].mean():.3f}"
               + (f", MILP time limit {args.milp_time_limit:g}" if milp else ""), flush=True)
@@ -466,8 +496,10 @@ def main():
         P, MU = predict_needs(models, levels, pool, setting)
         eval_models = args.eval_models
         pool_rmse = float(np.sqrt(np.mean((MU - pool["expected_need"].to_numpy())**2)))
-        M_need = float(setting.bound) if setting.rule in COUNT_RULES else 1.0
-        learned = {"M": M_need, "w": M_need * np.sqrt(np.log(4.0 / args.outcome_eta) / 2.0), "delta": args.delta,
+        need_range = float(np.ptp(train["true_need"].to_numpy(float)))
+        M_need = need_range if continuous else (float(setting.bound) if setting.rule in COUNT_RULES else 1.0)
+        w_eta = 0.0 if continuous and not setting.outcome_sd else M_need * np.sqrt(np.log(4.0 / args.outcome_eta) / 2.0)
+        learned = {"M": M_need, "w": w_eta, "delta": args.delta,
                    "val_rmse": None, "val_counts": None,
                    "time_limit": (args.milp_time_limit or None) if args.milp_time_limit is not None else 1.0,
                    "solver": args.milp_solver}
@@ -478,17 +510,46 @@ def main():
             learned["val_rmse"] = np.stack([[float(np.sqrt(np.mean((MU_val[j, vg == g] - vh[vg == g]) ** 2))) for g in (0, 1)]
                                             for j in range(len(models))])
             learned["val_counts"] = np.array([(vg == g).sum() for g in (0, 1)])
+            if args.calibrate_group:
+                if not continuous:
+                    raise SystemExit("--calibrate-group is only defined for the continuous (shift) rule")
+                pg = pool["group"].to_numpy()
+                bias = np.stack([[float(np.mean(MU_val[j, vg == g] - vh[vg == g])) for g in (0, 1)] for j in range(len(models))])
+                if args.calibrate_group == "mean":
+                    MU = np.maximum(MU - bias[:, pg], 0.0)
+                    MU_val = np.maximum(MU_val - bias[:, vg], 0.0)
+                else:
+                    coef = np.zeros((len(models), 2, 2))
+                    for j in range(len(models)):
+                        for g in (0, 1):
+                            b1, b0 = np.polyfit(MU_val[j, vg == g], vh[vg == g], 1)
+                            coef[j, g] = (b0, b1)
+                    MU = np.maximum(coef[:, pg, 0] + coef[:, pg, 1] * MU, 0.0)
+                    MU_val = np.maximum(coef[:, vg, 0] + coef[:, vg, 1] * MU_val, 0.0)
+                    print(f"[calibrate] linear recalibration slopes (mean over models): group 0 {coef[:, 0, 1].mean():.3f}, "
+                          f"group 1 {coef[:, 1, 1].mean():.3f}", flush=True)
+                P = MU.copy()
+                learned["val_rmse"] = np.stack([[float(np.sqrt(np.mean((MU_val[j, vg == g] - vh[vg == g]) ** 2))) for g in (0, 1)]
+                                                for j in range(len(models))])
+                pool_rmse = float(np.sqrt(np.mean((MU - pool["expected_need"].to_numpy())**2)))
+                print(f"[calibrate] mean validation bias per group (over models): "
+                      f"group 0 {bias[:, 0].mean():+.3f}, group 1 {bias[:, 1].mean():+.3f}; pool RMSE after {pool_rmse:.3f}", flush=True)
+        elif args.calibrate_group:
+            raise SystemExit("--calibrate-group needs a validation set (--val > 0)")
         print(f"[start] {setting.tag()} needs={args.needs} n={args.n} k={k} cohorts={args.cohorts} models={len(models)} "
               f"train={args.train} pool RMSE(mu) {pool_rmse:.3f}, need rate {pool['true_need'].mean():.2f} in {time.time()-start:.0f}s", flush=True)
 
-    binary = setting.rule in BINARY_RULES if expected else setting.rule not in COUNT_RULES
+    eps = args.eps if args.eps is not None else (0.1 * need_range if continuous else EPS)
+    binary = (setting.rule in BINARY_RULES if expected else setting.rule not in COUNT_RULES) and not continuous
+    if continuous:
+        print(f"[shift] need range in training {need_range:.2f}, eps {eps:.3f} per slot, M {need_range:.2f}", flush=True)
     jobs = []
     for c in range(args.cohorts):
         rows = slice(c * args.n, (c + 1) * args.n)
         jobs.append(delayed(solve_cohort)(c, pool.iloc[rows].reset_index(drop=True), P[:, rows], MU[:, rows],
                                           k, eval_models, args.lp_solver, binary=binary, scaled=setting.rule in COUNT_RULES,
-                                          score_on=args.needs, milp=milp, dp_max_k=args.dp_max_k, eps=args.eps, interval=interval,
-                                          learned=None if expected else learned))
+                                          score_on=args.needs, milp=milp, dp_max_k=args.dp_max_k, eps=eps, interval=interval,
+                                          learned=None if expected else learned, continuous=continuous))
     with parallel_config(backend="loky", inner_max_num_threads=1):
         results = Parallel(n_jobs=args.n_jobs)(jobs)
     df = pd.DataFrame([r for rows, _ in results for r in rows])
@@ -504,8 +565,12 @@ def main():
         tag = f"{setting.tag()}_train-{args.train}_n-{args.n}_{kpart}_cohorts-{args.cohorts}_models-{args.eval_models}"
     if milp is not None:
         tag += f"_milp-tl-{args.milp_time_limit:g}"
-    if args.eps != EPS:
+    if args.eps is not None and args.eps != EPS:
         tag += f"_eps-{args.eps:g}"
+    if args.calibrate_group:
+        tag += "_calib-group" + ("" if args.calibrate_group == "mean" else f"-{args.calibrate_group}")
+        if args.val != 1000:
+            tag += f"_val-{args.val}"
     df.to_csv(out_dir / f"synthetic_{tag}.csv", index=False)
     mult.to_csv(out_dir / f"multiplicity_{tag}.csv", index=False)
     text = summarise(df, mult)

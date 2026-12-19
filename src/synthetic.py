@@ -70,8 +70,9 @@ from scipy.stats import norm
 from sklearn.linear_model import LogisticRegression, SGDClassifier
 from sklearn.metrics import log_loss
 
-RULES = ("feature", "linear", "coin", "group_shift", "noisy", "logit", "count", "group_logit", "group_count")
+RULES = ("feature", "linear", "coin", "group_shift", "noisy", "logit", "count", "group_logit", "group_count", "shift")
 COUNT_RULES = ("count", "group_count")   # integer need 0..bound, multinomial models
+CONTINUOUS_RULES = ("shift",)             # real-valued need, regression models, need = utility
 MODEL_METHODS = ("bootstrap", "perturb", "sgd", "subsets")
 RASHOMON_EPS = 0.01   # validation log-loss slack of the paper
 
@@ -93,6 +94,11 @@ class Setting:
     label_noise: float = 0.0       # share of training labels flipped / resampled
     model_method: str = "bootstrap"
     cap: int = 0                   # > 0: at most this many group-1 people have need (the "unnatural" instance)
+    need_means: tuple = (2.0, 2.0)  # shift: mean of the need per group (sets the feature mean)
+    need_sds: tuple = (0.5, 0.5)    # shift: sd of the need per group (sets the feature sd)
+    quad: float = 0.0              # shift: need = z + quad * z^2 on the standardised index z (0 = linear)
+    outcome_sd: float = 0.0        # shift: realised need = expected need + N(0, outcome_sd^2), floored at 0
+    model_degree: int = 1          # shift: polynomial degree of the regression model
 
     def tag(self):
         parts = [self.rule, f"d-{self.d}", f"q-{self.q:g}"]
@@ -110,6 +116,14 @@ class Setting:
             parts.append(f"rates-{self.rates[0]:g}-{self.rates[1]:g}_scales-{self.scales[0]:g}-{self.scales[1]:g}")
         if self.rule == "group_count":
             parts.append(f"bound-{self.bound}")
+        if self.rule == "shift":
+            parts.append(f"means-{self.need_means[0]:g}-{self.need_means[1]:g}_sds-{self.need_sds[0]:g}-{self.need_sds[1]:g}")
+            if self.quad:
+                parts.append(f"quad-{self.quad:g}")
+            if self.outcome_sd:
+                parts.append(f"osd-{self.outcome_sd:g}")
+            if self.model_degree != 1:
+                parts.append(f"mdeg-{self.model_degree}")
         if self.include_group:
             parts.append("withgroup")
         if self.feature_noise:
@@ -142,6 +156,12 @@ def generate(setting, n, rng):
     x = rng.standard_normal((n, setting.d))
     group = (rng.random(n) < setting.q).astype(int)
     r = setting.rule
+    if r == "shift":   # groups differ only in their features; one need function for everyone
+        # x_j ~ N(m_g, s_g^2) per feature, z = (x_0 + x_1) / sqrt 2 ~ N(sqrt2 m_g, s_g^2), need = z + quad z^2:
+        # with quad = 0 the need of group g has mean need_means[g] and sd need_sds[g] exactly
+        means = np.asarray(setting.need_means, float) / np.sqrt(2.0)
+        sds = np.asarray(setting.need_sds, float)
+        x = means[group][:, None] + sds[group][:, None] * x
     cut1 = -norm.ppf(setting.rate)                 # P(x_0 > cut1) = rate
     cut2 = -np.sqrt(2.0) * norm.ppf(setting.rate)  # x_0 + x_1 ~ N(0, 2)
     if r == "feature":
@@ -164,6 +184,9 @@ def generate(setting, n, rng):
         sc = np.asarray(setting.scales, float)
         prob = _sigmoid(a[group] + sc[group] * (x[:, 0] + x[:, 1]) / np.sqrt(2.0))
         mu = prob if r == "group_logit" else setting.bound * prob
+    elif r == "shift":
+        z = (x[:, 0] + x[:, 1]) / np.sqrt(2.0)
+        mu = np.maximum(z + setting.quad * z ** 2, 0.0)   # the rare negative value is floored at 0
     else:  # count
         prob = _sigmoid(x[:, 0] + x[:, 1] + np.asarray(setting.shift, float)[group])
         mu = setting.bound * prob
@@ -174,6 +197,9 @@ def generate(setting, n, rng):
     if r in COUNT_RULES:
         h = rng.binomial(setting.bound, mu / setting.bound)
         p_true = 1 - (1 - mu / setting.bound) ** setting.bound
+    elif r == "shift":   # the need is observed as is (plus optional outcome noise); utility = need
+        h = mu if not setting.outcome_sd else np.maximum(mu + setting.outcome_sd * rng.standard_normal(n), 0.0)
+        p_true = mu
     else:
         h = (rng.random(n) < mu).astype(int)
         p_true = mu
@@ -181,7 +207,7 @@ def generate(setting, n, rng):
     frame.insert(0, "person_id", np.arange(n))
     frame["group"] = group
     frame["expected_need"] = mu
-    frame["true_need"] = h.astype(int)
+    frame["true_need"] = h.astype(float) if r == "shift" else h.astype(int)
     frame["p_true"] = p_true
     return frame
 
@@ -224,6 +250,8 @@ def noisy_labels(y, setting, rng):
     hit = rng.random(len(y)) < setting.label_noise
     if setting.rule in COUNT_RULES:
         y[hit] = rng.integers(0, setting.bound + 1, hit.sum())
+    elif setting.rule in CONTINUOUS_RULES:
+        y[hit] = rng.choice(y, hit.sum())
     else:
         y[hit] = 1 - y[hit]
     return y
@@ -255,6 +283,11 @@ def fit_models(train, setting, models, rng, C=1.0):
     the integer need levels they predict over. Label noise is applied to the
     training labels here."""
     X = feature_matrix(train, setting)
+    if setting.rule in CONTINUOUS_RULES:   # real-valued need: bootstrapped polynomial regression, no levels
+        if setting.model_method != "bootstrap":
+            raise ValueError("continuous need: only the bootstrap model method is implemented")
+        y = noisy_labels(train["true_need"].to_numpy(float), setting, rng)
+        return _bootstrap_regression(X, y, models, rng, setting.model_degree), None
     y = noisy_labels(train["true_need"].to_numpy(int), setting, rng)
     levels = _levels(setting)
     method = setting.model_method
@@ -292,6 +325,19 @@ def _bootstrap(X, y, models, rng, C):
         clf = LogisticRegression(C=C, max_iter=1000)
         clf.fit(Xb, yb)
         fitted.append(clf)
+    return fitted
+
+
+def _bootstrap_regression(X, y, models, rng, degree):
+    """`models` least-squares polynomial regressions of the need on the features, each on a bootstrap resample."""
+    from sklearn.linear_model import LinearRegression
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import PolynomialFeatures
+    fitted = []
+    for _ in range(models):
+        idx = rng.integers(0, len(y), len(y))
+        reg = make_pipeline(PolynomialFeatures(degree, include_bias=False), LinearRegression())
+        fitted.append(reg.fit(X[idx], y[idx]))
     return fitted
 
 
@@ -357,8 +403,12 @@ def _subsets(Xf, yf, Xv, yv, levels, best, models, rng, C, setting):
 
 
 def predict_needs(models, levels, frame, setting):
-    """(M, n) arrays: qualification probability P(h >= 1) and expected need."""
+    """(M, n) arrays: qualification probability P(h >= 1) and expected need.
+    Continuous need (levels None): the predicted need, floored at 0, in both slots (utility = need)."""
     X = feature_matrix(frame, setting)
+    if levels is None:
+        MU = np.vstack([np.maximum(reg.predict(X), 0.0) for reg in models])
+        return MU.copy(), MU
     P, MU = [], []
     for clf in models:
         proba = np.zeros((len(frame), len(levels)))
